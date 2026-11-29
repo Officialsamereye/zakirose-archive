@@ -948,6 +948,29 @@ function friendlyErr(msg) {
   return msg;
 }
 
+/* Watchdog: if a running copy/backup moves no data for 20 minutes, restart just that job.
+   Finished files are skipped on restart, so nothing is re-sent. */
+async function watchdog() {
+  st.wd = st.wd || new Map();
+  for (const j of st.jobs.filter(j => ["copy", "backup", "bkearly"].includes(j.kind) && !j.status.finished)) {
+    const k = j.id + "@" + j.exec, b = (st.stats.get(j.group) || {}).bytes || 0, w = st.wd.get(k);
+    if (!w || w.bytes !== b) { st.wd.set(k, {bytes: b, since: Date.now()}); continue; }
+    if (Date.now() - w.since < 20 * 60e3 || st.busy.has("wd|" + k)) continue;
+    st.busy.add("wd|" + k);
+    log(`${j.name}: no progress for 20 minutes; restarting it`, "e");
+    try {
+      await rc("job/stop", {jobid: j.id}).catch(() => {});
+      let done = false;
+      for (let i = 0; i < 60 && !done; i++) { const s = await rc("job/status", {jobid: j.id}).catch(() => null); done = !s || s.finished; if (!done) await new Promise(r => setTimeout(r, 1000)); }
+      if (!done) { st.engineWedged = true; log("The engine isn't responding. Quit and reopen Zaki Rose Archive to restart it.", "e"); continue; }
+      st.jobs = st.jobs.filter(x => x !== j); saveJobs(); st.wd.delete(k);
+      if (j.kind === "copy") await startCopy(j.lane, j.name);
+      else if (j.kind === "backup") { const r = st.reports.dropbox.get(j.name); if (r) await startBackup(r); }
+      // early backups simply run again on their next round
+    } finally { st.busy.delete("wd|" + k); }
+  }
+}
+
 /* restart running copies so a new "files at once" value takes effect (done files are skipped) */
 async function restartCopies() {
   const running = st.jobs.filter(j => (j.kind === "copy" || j.kind === "backup") && !j.status.finished);
@@ -1421,6 +1444,7 @@ async function tick() {
     if (Date.now() - st.lastAbout > 300000) await refreshAbout();
     if (tickN++ % 20 === 0) { const want = currentLimit(st.settings.speed); await rc("core/bwlimit", {rate: want}).catch(() => {}); }
     await advance();
+    await watchdog().catch(() => {});
     await watchVerified();
     await advanceBackups();
   } catch (e) {
@@ -1429,7 +1453,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.19";
+const PAGE_VERSION = "1.20";
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }
   if (st.env.appVersion && PAGE_VERSION.indexOf("__") !== 0 && st.env.appVersion !== PAGE_VERSION && new URLSearchParams(location.search).get("v") !== st.env.appVersion) {

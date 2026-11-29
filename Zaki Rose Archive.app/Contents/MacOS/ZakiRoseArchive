@@ -25,38 +25,45 @@ printf '{"supportDir":"%s","appVersion":"%s","rclone":"%s"}\n' "$SUP" "$VERSION"
 
 running() { curl -s -f -m 2 -u "zr:$PASS" -X POST "http://127.0.0.1:$PORT/core/version" >/dev/null 2>&1; }
 
-if ! running; then
-  BW="$(plutil -extract bwlimit raw -o - "$SUP/settings.json" 2>/dev/null)"
-  [ -z "$BW" ] && BW="00:00,off 23:59,off"
-  # The engine runs as its own launchd service so macOS privacy permissions
-  # (Full Disk Access) apply to rclone itself.
-  ARGS=("$RCLONE" rcd
-    --rc-addr "127.0.0.1:$PORT" --rc-user zr --rc-pass "$PASS"
-    --rc-files "$UI" --rc-serve --rc-job-expire-duration 2h
-    --bwlimit "$BW" --transfers 8 --checkers 16
-    --dropbox-batch-mode sync --dropbox-chunk-size 32Mi
-    --drive-chunk-size 32Mi --drive-stop-on-upload-limit
-    --buffer-size 8Mi --use-mmap --max-buffer-memory 1536Mi
-    --retries 5 --low-level-retries 20
-    --log-file "$SUP/logs/engine.log" --log-level INFO)
-  {
-    echo '<?xml version="1.0" encoding="UTF-8"?>'
-    echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
-    echo '<plist version="1.0"><dict>'
-    echo "<key>Label</key><string>$LABEL</string>"
-    echo '<key>ProgramArguments</key><array>'
-    for a in "${ARGS[@]}"; do a="${a//&/&amp;}"; a="${a//</&lt;}"; echo "<string>$a</string>"; done
-    echo '</array>'
-    echo '<key>RunAtLoad</key><true/>'
-    echo '<key>ProcessType</key><string>Background</string>'
-    echo "<key>StandardErrorPath</key><string>$SUP/logs/engine-launch.log</string>"
-    echo '</dict></plist>'
-  } > "$PLIST"
-  chmod 600 "$PLIST"
+BW="$(plutil -extract bwlimit raw -o - "$SUP/settings.json" 2>/dev/null)"
+[ -z "$BW" ] && BW="00:00,off 23:59,off"
+# The engine runs as its own launchd service so macOS privacy permissions
+# (Full Disk Access) apply to rclone itself.
+ARGS=("$RCLONE" rcd
+  --rc-addr "127.0.0.1:$PORT" --rc-user zr --rc-pass "$PASS"
+  --rc-files "$UI" --rc-serve --rc-job-expire-duration 2h
+  --bwlimit "$BW" --transfers 8 --checkers 16
+  --dropbox-batch-mode sync --dropbox-chunk-size 16Mi
+  --drive-chunk-size 16Mi --drive-stop-on-upload-limit
+  --buffer-size 8Mi --use-mmap
+  --log-file "$SUP/logs/engine.log" --log-level INFO)
+NEWPLIST="$(mktemp)"
+{
+  echo '<?xml version="1.0" encoding="UTF-8"?>'
+  echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+  echo '<plist version="1.0"><dict>'
+  echo "<key>Label</key><string>$LABEL</string>"
+  echo '<key>ProgramArguments</key><array>'
+  for a in "${ARGS[@]}"; do a="${a//&/&amp;}"; a="${a//</&lt;}"; echo "<string>$a</string>"; done
+  echo '</array>'
+  echo '<key>RunAtLoad</key><true/>'
+  echo '<key>ProcessType</key><string>Background</string>'
+  echo "<key>StandardErrorPath</key><string>$SUP/logs/engine-launch.log</string>"
+  echo '</dict></plist>'
+} > "$NEWPLIST"
+# compare ignoring the bandwidth line (that changes with Settings and is applied live)
+CHANGED=1; [ -f "$PLIST" ] && diff <(grep -v -- '--bwlimit' "$PLIST" | grep -v ',' ) <(grep -v -- '--bwlimit' "$NEWPLIST" | grep -v ',') >/dev/null && CHANGED=0
+if ! running || [ "$CHANGED" = 1 ]; then
+  mv "$NEWPLIST" "$PLIST"; chmod 600 "$PLIST"
   launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1
+  sleep 1
+  pkill -f "rclone rcd --rc-addr 127.0.0.1:$PORT" >/dev/null 2>&1   # a wedged engine may ignore launchd
+  sleep 1
   launchctl bootstrap "gui/$(id -u)" "$PLIST" >/dev/null 2>&1 || launchctl kickstart -k "gui/$(id -u)/$LABEL" >/dev/null 2>&1
-  for i in $(seq 1 40); do running && break; sleep 0.25; done
+  for i in $(seq 1 60); do running && break; sleep 0.5; done
   if ! running; then alert "The transfer engine didn't start. Details are in: $SUP/logs/engine.log"; exit 1; fi
+else
+  rm -f "$NEWPLIST"
 fi
 
 # keep the Mac awake (not the screen) while the engine runs

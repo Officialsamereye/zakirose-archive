@@ -1453,7 +1453,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.20";
+const PAGE_VERSION = "1.21";
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }
   if (st.env.appVersion && PAGE_VERSION.indexOf("__") !== 0 && st.env.appVersion !== PAGE_VERSION && new URLSearchParams(location.search).get("v") !== st.env.appVersion) {

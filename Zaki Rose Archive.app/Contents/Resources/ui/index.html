@@ -347,12 +347,15 @@ const DEFAULTS = {
   transfers: 32, parallel: 1, autoStart: true, verify: "full", samples: 6,
   speed: {start: "08:00", end: "19:00", work: "25M", off: "off", weekends: true},
   money: {v: 2, llPerTBmo: 46.04, llPlanTB: 45, dbxPerTBmo: 10, overPerTBmo: 80, discount: 1500},
-  held: [], bwlimit: ""
+  held: [], bwlimit: "",
+  // More LucidLink drop folders that feed the same Dropbox archive (e.g. the Gold share).
+  extraDrops: {dropbox: ["/Volumes/zakirose/gold/DropboxArchive"]}
 };
 
 const st = {
   env: {}, settings: null, online: false, remotes: [],
   drops: {dropbox: [], gdrive: []},           // folder names in each drop folder
+  dropSrc: new Map(),                          // lane|name -> drop folder it came from (if not the main one)
   reports: {dropbox: new Map(), gdrive: new Map()}, // name -> report
   reportMods: new Map(), sizes: new Map(),      // key -> {count,bytes}
   busy: new Set(), phase: new Map(), errors: new Map(),
@@ -404,7 +407,7 @@ async function uploadText(fs, filename, text, type = "application/json") {
 
 /* jobs we started, remembered across reloads (rclone keeps finished results ~2h) */
 function loadJobs() { try { return JSON.parse(localStorage.getItem("zra.jobs") || "[]"); } catch { return []; } }
-function saveJobs() { try { localStorage.setItem("zra.jobs", JSON.stringify(st.jobs.slice(-200))); } catch {} }
+function saveJobs() { try { localStorage.setItem("zra.jobs", JSON.stringify(st.jobs.slice(-200), (k, v) => k === "hashsum" && Array.isArray(v) ? null : v)); } catch {} }
 async function startJob(kind, lane, name, path, params) {
   const group = `zra|${kind}|${lane}|${name}`;
   await rc("core/stats-delete", {group}).catch(() => {}); // fresh counters for each run
@@ -433,6 +436,10 @@ function laneFs(lane) { const l = st.settings.lanes[lane]; return `${l.remote}:$
 function dropFs(lane) { const s = st.settings; return s.dropPath[lane] || (s.lucidRoot ? join(s.lucidRoot.replace(/\/$/, ""), s.drop[lane]) : ""); }
 const baseName = p => (p || "").replace(/\/+$/, "").split("/").pop() || p;
 function volumeOf(p) { const m = /^\/Volumes\/[^/]+/.exec(p || ""); return m ? m[0] : (p || "").replace(/\/[^/]*$/, "") || "/"; }
+function projParent(lane, name) { return st.dropSrc.get(lane + "|" + name) || dropFs(lane); }
+function projFs(lane, name) { return join(projParent(lane, name), name); }
+function shareOf(path) { const parts = (path || "").replace(/\/+$/, "").split("/"); return parts[parts.length - 2] || ""; }
+function srcTag(lane, name) { const p = st.dropSrc.get(lane + "|" + name); return p ? ` <span class="badge b-queued" title="${esc(p)}">${esc(shareOf(p))}</span>` : ""; }
 function reportsFs(lane) { return join(laneFs(lane), st.settings.reportsFolder); }
 function laneReady(lane) { const l = st.settings.lanes[lane]; return l.enabled && !!dropFs(lane) && st.remotes.includes(l.remote); }
 
@@ -490,6 +497,16 @@ async function scan() {
     try {
       st.drops[lane] = await listDirs(dropFs(lane)); st.errors.delete("drop|" + lane); st.lastScanOk = Date.now();
       if (!st.drops[lane].length && await blockedByMac(dropFs(lane))) st.errors.set("drop|" + lane, "operation not permitted");
+      for (const k of [...st.dropSrc.keys()]) if (k.startsWith(lane + "|")) st.dropSrc.delete(k);
+      for (const extra of (st.settings.extraDrops || {})[lane] || []) {
+        try {
+          for (const n of await listDirs(extra)) {
+            if (st.drops[lane].includes(n)) { st.errors.set(lane + "|" + n, `A project named ${n} is in more than one drop folder. Rename one of them.`); continue; }
+            st.drops[lane].push(n); st.dropSrc.set(lane + "|" + n, extra);
+          }
+          st.errors.delete("drop|" + lane + "|" + extra);
+        } catch (e) { st.errors.set("drop|" + lane + "|" + extra, e.message); }
+      }
     }
     catch (e) { st.drops[lane] = []; st.errors.set("drop|" + lane, e.message); }
     try {
@@ -512,7 +529,7 @@ async function scan() {
       const key = lane + "|" + name;
       if (!st.sizes.has(key) && !st.busy.has("size|" + key)) {
         st.busy.add("size|" + key);
-        rc("operations/size", {fs: join(dropFs(lane), name), _filter: FILTER})
+        rc("operations/size", {fs: projFs(lane, name), _filter: FILTER})
           .then(s => { st.sizes.set(key, s); render(); })
           .catch(() => {}).finally(() => st.busy.delete("size|" + key));
       }
@@ -595,8 +612,8 @@ async function cleanLeftover(lane, name) {
   const key = lane + "|" + name; if (st.busy.has("left|" + key)) return;
   st.busy.add("left|" + key);
   try {
-    const z = await rc("operations/size", {fs: join(dropFs(lane), name), _filter: FILTER});
-    if (z.count === 0) { await rc("operations/purge", {fs: dropFs(lane), remote: name}); st.drops[lane] = st.drops[lane].filter(n => n !== name); log(`${name}: cleared leftover system files`); }
+    const z = await rc("operations/size", {fs: projFs(lane, name), _filter: FILTER});
+    if (z.count === 0) { await rc("operations/purge", {fs: projParent(lane, name), remote: name}); st.drops[lane] = st.drops[lane].filter(n => n !== name); log(`${name}: cleared leftover system files`); }
     else st.errors.set(key, `This project was already archived and removed, but ${z.count} new file(s) appeared in its LucidLink folder. They have not been copied. Move them into a new project folder.`);
   } catch {} finally { st.busy.delete("left|" + key); render(); }
 }
@@ -604,7 +621,7 @@ async function startCopy(lane, name) {
   const key = lane + "|" + name; st.errors.delete(key);
   await rc("operations/mkdir", {fs: laneFs(lane), remote: ""}).catch(() => {});
   await startJob("copy", lane, name, "sync/copy", {
-    srcFs: join(dropFs(lane), name), dstFs: join(laneFs(lane), name), _filter: FILTER,
+    srcFs: projFs(lane, name), dstFs: join(laneFs(lane), name), _filter: FILTER,
     _config: {Transfers: Number(st.settings.transfers), Checkers: Number(st.settings.transfers) * 2}
   });
   log(`Started ${name} → ${LANES[lane]}`, "g");
@@ -627,7 +644,7 @@ function pendingFiles(rep, listing) {
 // Older verified reports have no per-file ledger: record one from the listings without re-reading anything.
 // Only files whose size and time already match the copy are recorded; anything else gets checked.
 async function baselineLedger(lane, name, rep) {
-  const [src, dst] = await Promise.all([listFiles(join(dropFs(lane), name)), listFiles(join(laneFs(lane), name))]);
+  const [src, dst] = await Promise.all([listFiles(projFs(lane, name)), listFiles(join(laneFs(lane), name))]);
   const files = {};
   for (const [p, v] of Object.entries(src)) { const d = dst[p]; if (d && d[0] === v[0]) files[p] = v; }
   rep.files = files; rep.ledgerFrom = "baseline after full check"; await writeReport(lane, rep);
@@ -636,26 +653,26 @@ async function baselineLedger(lane, name, rep) {
 // Copy + fingerprint only the new/changed files of an already-verified project.
 async function startIncremental(lane, name, paths) {
   st.inc.set(lane + "|" + name, paths);
-  await startJob("icopy", lane, name, "sync/copy", {srcFs: join(dropFs(lane), name), dstFs: join(laneFs(lane), name), _filter: onlyFiles(paths),
+  await startJob("icopy", lane, name, "sync/copy", {srcFs: projFs(lane, name), dstFs: join(laneFs(lane), name), _filter: onlyFiles(paths),
     _config: {Transfers: Number(st.settings.transfers), Checkers: 8}});
   log(`${name}: ${paths.length} new or changed file${paths.length === 1 ? "" : "s"}; copying and checking only ${paths.length === 1 ? "that one" : "those"}`);
 }
 async function finishIncremental(lane, name, kind, job) {
   const key = lane + "|" + name, rep = st.reports[lane].get(name);
-  const paths = st.inc.get(key) || pendingFiles(rep, await listFiles(join(dropFs(lane), name)));
+  const paths = st.inc.get(key) || pendingFiles(rep, await listFiles(projFs(lane, name)));
   if (kind === "icopy") {
     if (!job.status.success) { rep.incError = friendlyErr(job.status.error) || "Copy failed"; await writeReport(lane, rep); return; }
-    await startJob("icheck", lane, name, "operations/check", {srcFs: join(dropFs(lane), name), dstFs: join(laneFs(lane), name), oneWay: true, combined: true,
+    await startJob("icheck", lane, name, "operations/check", {srcFs: projFs(lane, name), dstFs: join(laneFs(lane), name), oneWay: true, combined: true,
       _filter: onlyFiles(paths), _config: {Checkers: 8}});
     return;
   }
-  const out = job.status.output || {}, listing = await listFiles(join(dropFs(lane), name));
+  const out = job.status.output || {}, listing = await listFiles(projFs(lane, name));
   rep.files = rep.files || {};
   for (const line of out.combined || []) if (line.startsWith("= ")) { const p = line.slice(2); if (listing[p]) rep.files[p] = listing[p]; }
   const bad = [...(out.differ || []), ...(out.missingOnDst || []), ...(out.error || [])];
   rep.incError = bad.length ? `${bad.length} changed file(s) didn't match after copying: ${bad.slice(0, 3).join(", ")}` : null;
   rep.updates = [...(rep.updates || []), {at: new Date().toISOString(), files: paths.length, ok: !bad.length}];
-  const sz = await rc("operations/size", {fs: join(dropFs(lane), name), _filter: FILTER}); rep.size.source = sz;
+  const sz = await rc("operations/size", {fs: projFs(lane, name), _filter: FILTER}); rep.size.source = sz;
   await writeReport(lane, rep); st.inc.delete(key);
   log(`${name}: ${bad.length ? "update needs attention" : `${paths.length} updated file(s) fingerprinted; project still verified`}`, bad.length ? "e" : "g");
 }
@@ -672,12 +689,12 @@ async function watchVerified() {
     if (!rep.files) { run(key, () => baselineLedger(lane, name, rep)); continue; }
     if (Date.now() - (st.lastWatch.get(key) || 0) < 10 * 60e3) continue;
     st.lastWatch.set(key, Date.now());
-    run(key, async () => { const pend = pendingFiles(rep, await listFiles(join(dropFs(lane), name))); if (pend.length) await startIncremental(lane, name, pend); });
+    run(key, async () => { const pend = pendingFiles(rep, await listFiles(projFs(lane, name))); if (pend.length) await startIncremental(lane, name, pend); });
   }
 }
 async function beginVerify(lane, name) {
   const key = lane + "|" + name;
-  const src = join(dropFs(lane), name), dst = join(laneFs(lane), name);
+  const src = projFs(lane, name), dst = join(laneFs(lane), name);
   if (true) { // fingerprint check is mandatory
     await startJob("verify", lane, name, "operations/check", {srcFs: src, dstFs: dst, oneWay: true, combined: true, _filter: FILTER,
       _config: {Checkers: 8}});
@@ -690,7 +707,7 @@ async function beginVerify(lane, name) {
 }
 async function finishVerify(lane, name, verJob, upgrade = false) {
   const key = lane + "|" + name, s = st.settings;
-  const src = join(dropFs(lane), name), dst = join(laneFs(lane), name);
+  const src = projFs(lane, name), dst = join(laneFs(lane), name);
   const copy = latestJob("copy", lane, name);
   st.phase.set(key, "media"); render();
   try {
@@ -763,6 +780,7 @@ async function advanceBackups() {
   let running = st.jobs.some(j => isBk(j) && !j.status.finished);
   // record finished early batches
   for (const j of st.jobs.filter(j => j.kind === "bkearly" && j.status.finished && !j.done)) { j.done = true; saveJobs(); run("bkearly|" + j.name, () => finishEarly(j)); }
+  gvAdvance(reps);
   for (const r of reps) {
     const key = "backup|" + r.project; if (st.busy.has(key)) continue;
     const j = latestJob("backup", "dropbox", r.project), b = r.backup || {};
@@ -781,6 +799,90 @@ async function advanceBackups() {
     .sort((a, b) => ((st.bkEarly[a] || {}).last || 0) - ((st.bkEarly[b] || {}).last || 0));
   if (early.length) run("bkearly|" + early[0], () => startEarly(early[0]));
 }
+
+/* ---------- Google fingerprint check: Google must hold every Dropbox file, byte for byte ---------- */
+// Dropbox and Google keep different fingerprints, so Dropbox's files are read back and MD5'd, then
+// compared with the MD5 Google keeps for each file. The file count must also match the count that was
+// fingerprinted against LucidLink, so a short Dropbox listing can never pass.
+const isGv = j => j.kind === "gvsrc" || j.kind === "gvdst";
+function gvAdvance(reps) {
+  let running = st.jobs.some(j => isGv(j) && !j.status.finished && !j.lost);
+  for (const r of reps) {
+    if ((r.backup || {}).status !== "done" || r.dropboxClearedAt) continue;
+    const g = r.gverify || {}, key = "gv|" + r.project;
+    if (st.busy.has(key) || g.status === "passed" || g.status === "failed") continue;
+    const a = latestJob("gvsrc", "dropbox", r.project), b = latestJob("gvdst", "dropbox", r.project);
+    const live = g.status === "checking" && a && b && g.run === a.exec + ":" + a.id && !a.lost && !b.lost;
+    if (live) { if (a.status.finished && b.status.finished) run(key, () => gvFinish(r, a, b)); continue; }
+    if (running) continue;
+    running = true; run(key, () => gvStart(r));
+  }
+}
+async function gvStart(r) {
+  const src = join(laneFs("dropbox"), r.project), dst = join(backupFs(), r.project);
+  await startJob("gvsrc", "dropbox", r.project, "operations/hashsum", {fs: src, hashType: "md5", download: true, _filter: FILTER, _config: {Checkers: 8}});
+  const a = st.jobs[st.jobs.length - 1];
+  await startJob("gvdst", "dropbox", r.project, "operations/hashsum", {fs: dst, hashType: "md5", _filter: FILTER});
+  r.gverify = {status: "checking", startedAt: new Date().toISOString(), run: a.exec + ":" + a.id};
+  await writeReport("dropbox", r);
+  log(`${r.project}: fingerprint-checking Google Drive against Dropbox`);
+}
+function parseSums(j) {
+  const m = new Map();
+  for (const line of ((j.status.output || {}).hashsum || [])) { const i = line.indexOf("  "); if (i > 0) m.set(line.slice(i + 2), line.slice(0, i).trim().toLowerCase()); }
+  return m;
+}
+async function gvFinish(r, a, b) {
+  // The fingerprint lists aren't kept across a reload; fetch them from the engine again if needed.
+  const lost = j => !j.status.error && (!j.status.output || !Array.isArray(j.status.output.hashsum));
+  for (const j of [a, b]) if (lost(j)) {
+    const s = await rc("job/status", {jobid: j.id}).catch(() => null); if (s && s.executeId === j.exec) j.status = s;
+  }
+  if ([a, b].some(lost)) { r.gverify = {status: "queued"}; await writeReport("dropbox", r); return; }
+  const err = a.status.error || b.status.error;
+  if (err && /cancel|stopp/i.test(err)) { r.gverify = {status: "queued"}; await writeReport("dropbox", r); return; }
+  const A = parseSums(a), B = parseSums(b), missing = [], differ = [], unhashed = [];
+  for (const [path, h] of A) { const g = B.get(path); if (g === undefined) missing.push(path); else if (!h || !g) unhashed.push(path); else if (h !== g) differ.push(path); }
+  const expect = (r.size && r.size.destination && r.size.destination.count) || 0;
+  const short = A.size < expect;
+  const ok = !err && A.size > 0 && !short && !missing.length && !differ.length && !unhashed.length;
+  r.gverify = {status: ok ? "passed" : "failed", checkedAt: new Date().toISOString(), files: A.size, expected: expect,
+    missing: missing.slice(0, 50), differ: differ.slice(0, 50), unhashed: unhashed.slice(0, 50),
+    counts: {missing: missing.length, differ: differ.length, unhashed: unhashed.length},
+    error: err ? err : short ? `Dropbox listed ${A.size.toLocaleString()} files but ${expect.toLocaleString()} were verified from LucidLink.` : missing.length ? `${missing.length.toLocaleString()} file(s) missing in Google Drive.` : differ.length ? `${differ.length.toLocaleString()} file(s) differ in Google Drive.` : unhashed.length ? `${unhashed.length.toLocaleString()} file(s) had no fingerprint to compare.` : null};
+  a.status.output = null; b.status.output = null; saveJobs();
+  await writeReport("dropbox", r);
+  ok ? notify("Google verified", `${r.project}: all ${A.size.toLocaleString()} files match Dropbox.`) : notify("Google check needs attention", r.project);
+  log(`${r.project}: Google Drive fingerprint check ${ok ? "passed (" + A.size.toLocaleString() + " files)" : "failed: " + r.gverify.error}`, ok ? "g" : "e");
+}
+async function gvRetry(name) {
+  const r = st.reports.dropbox.get(name); if (!r) return;
+  r.gverify = {status: "queued"}; await writeReport("dropbox", r); render();
+}
+async function clearDropbox(name) {
+  const r = st.reports.dropbox.get(name), key = "clear|" + name;
+  if (!r || st.busy.has(key)) return;
+  if (!r.confirmedAt) { toast("Remove it from LucidLink first: Dropbox is the copy LucidLink is checked against."); return; }
+  if (!r.gverify || r.gverify.status !== "passed") { toast("Google Drive hasn't passed the fingerprint check yet."); return; }
+  if (!confirm(`Clear ${name} from Dropbox?\n\nGoogle Drive passed the full fingerprint check: all ${r.gverify.files.toLocaleString()} files match Dropbox byte for byte. Google Drive becomes the only archive copy. Dropbox keeps deleted files recoverable for a limited time.`)) return;
+  st.busy.add(key);
+  try {
+    const z = await rc("operations/size", {fs: join(laneFs("dropbox"), name), _filter: FILTER});
+    if (z.count !== r.gverify.files) {
+      r.gverify = {status: "queued"}; await writeReport("dropbox", r);
+      toast(`${name} changed in Dropbox since the Google check, so it's being checked again.`); return;
+    }
+    await rc("operations/purge", {fs: laneFs("dropbox"), remote: name});
+    r.dropboxClearedAt = new Date().toISOString(); r.dropboxClearedBytes = z.bytes;
+    await writeReport("dropbox", r);
+    log(`${name}: cleared from Dropbox (${fmtB(z.bytes)}); Google Drive holds the verified copy`, "g");
+  } catch (e) { toast(`Couldn't clear ${name}: ${e.message}`); }
+  finally { st.busy.delete(key); render(); }
+}
+document.addEventListener("click", e => {
+  const c = e.target.closest("[data-dbxclear]"); if (c) clearDropbox(c.dataset.dbxclear);
+  const g = e.target.closest("[data-gvretry]"); if (g) gvRetry(g.dataset.gvretry);
+});
 async function startEarly(name) {
   const w = bwNow(); if (!w.start) { w.start = Date.now(); await saveBw(); }
   await rc("operations/mkdir", {fs: backupFs(), remote: ""}).catch(() => {});
@@ -1037,7 +1139,7 @@ function openConfirm(lane, name) {
   };
 }
 async function confirmRemove(lane, name) {
-  const key = lane + "|" + name, r = st.reports[lane].get(name), src = join(dropFs(lane), name);
+  const key = lane + "|" + name, r = st.reports[lane].get(name), src = projFs(lane, name);
   if (!isFull(r)) throw new Error(`${name} hasn't passed a full fingerprint check yet, so it can't be removed.`);
   if (!r.files) throw new Error(`${name} is still recording its fingerprint list. Try again in a minute.`);
   const pend = pendingFiles(r, await listFiles(src));
@@ -1047,10 +1149,10 @@ async function confirmRemove(lane, name) {
   }
   const now = await rc("operations/size", {fs: src, _filter: FILTER});
   st.phase.set(key, "removing"); render();
-  await rc("operations/purge", {fs: dropFs(lane), remote: name});
+  await rc("operations/purge", {fs: projParent(lane, name), remote: name});
   await new Promise(r => setTimeout(r, 1500));
   const left = await rc("operations/size", {fs: src, _filter: FILTER}).catch(() => null);
-  if (left && left.count === 0) await rc("operations/purge", {fs: dropFs(lane), remote: name}).catch(() => {});
+  if (left && left.count === 0) await rc("operations/purge", {fs: projParent(lane, name), remote: name}).catch(() => {});
   r.confirmedAt = new Date().toISOString(); r.removedBytes = now.bytes;
   await writeReport(lane, r);
   st.phase.delete(key); st.drops[lane] = st.drops[lane].filter(n => n !== name); st.sizes.delete(key);
@@ -1076,7 +1178,10 @@ function render() {
     const e = st.errors.get("drop|" + l);
     return `<div class="lane"><span class="dot ${conn && !e ? "on" : "off"}"></span>
       <span class="path">${esc(baseName(dropFs(l)))}</span> → <strong>${esc(LANES[l])}</strong> <span class="path">${esc(s.lanes[l].path)}</span>
-      ${!conn ? `<span class="bad">· “${esc(s.lanes[l].remote)}” isn't connected in rclone</span>` : e ? `<span class="bad">· ${/permit|denied/i.test(e) ? "macOS is blocking access" : "drop folder not found"}</span>` : `<span>· ${st.drops[l].length} project${st.drops[l].length === 1 ? "" : "s"} seen</span>`}</div>`;
+      ${!conn ? `<span class="bad">· “${esc(s.lanes[l].remote)}” isn't connected in rclone</span>` : e ? `<span class="bad">· ${/permit|denied/i.test(e) ? "macOS is blocking access" : "drop folder not found"}</span>` : `<span>· ${st.drops[l].length} project${st.drops[l].length === 1 ? "" : "s"} seen</span>`}</div>`
+      + ((s.extraDrops || {})[l] || []).map(x => { const xe = st.errors.get("drop|" + l + "|" + x), nx = st.drops[l].filter(n => st.dropSrc.get(l + "|" + n) === x).length;
+        return `<div class="lane"><span class="dot ${conn && !xe ? "on" : "off"}"></span><span class="path">${esc(shareOf(x))}/${esc(baseName(x))}</span> → <strong>${esc(LANES[l])}</strong> <span class="path">${esc(s.lanes[l].path)}</span>
+        ${xe ? `<span class="bad">· ${/permit|denied/i.test(xe) ? "macOS is blocking access" : "drop folder not found (is the share mounted?)"}</span>` : `<span>· ${nx} project${nx === 1 ? "" : "s"} seen</span>`}</div>`; }).join("");
   }).join("");
   // pipeline
   const items = [];
@@ -1156,7 +1261,7 @@ function renderBackups() {
   }).join("");
   if (!reps.length && !earlyRows) { $("#bkList").innerHTML = `<div class="empty" style="padding:22px">Projects show up here once they're verified in Dropbox.</div>`; return; }
   const LBL = {copying: ["Copying", "b-transferring"], done: ["Backed up", "b-ready"], failed: ["Needs attention", "b-attention"], waiting: ["Waiting for next batch", "b-paused"], queued: ["Queued", "b-queued"]};
-  $("#bkList").innerHTML = `<div class="tablewrap"><table><tr><th>Project</th><th>Size</th><th>Status</th><th>Progress</th><th></th></tr>${earlyRows}${reps.map(r => {
+  $("#bkList").innerHTML = `<div class="tablewrap"><table><tr><th>Project</th><th>Size</th><th>Status</th><th>Progress</th><th>Google check</th><th></th></tr>${earlyRows}${reps.map(r => {
     const stt = bkState(r), j = latestJob("backup", "dropbox", r.project), total = r.size.destination.bytes;
     const live = stt === "copying" ? (st.stats.get(j.group) || {}) : null;
     const done = stt === "done" ? total : Math.min(total, ((r.backup || {}).bytesSent || 0) + (live ? live.bytes || 0 : 0));
@@ -1165,10 +1270,31 @@ function renderBackups() {
       <td style="min-width:220px"><div class="prog" style="height:6px"><i style="width:${total ? (done / total * 100).toFixed(1) : 0}%"></i></div>
       <div style="font-size:12px;color:var(--muted);margin-top:4px">${stt === "done" ? `✓ ${(r.backup.size?.destination.count || 0).toLocaleString()} file${r.backup.size?.destination.count === 1 ? "" : "s"} match${r.backup.size?.destination.count === 1 ? "es" : ""} Dropbox` : `${fmtB(done)} of ${fmtB(total)}${speed ? ` · ${fmtB(speed)}/s` : ""}`}</div>
       ${stt === "failed" && r.backup.error ? `<div style="font-size:12px;color:var(--bad);margin-top:4px">${esc(friendlyErr(r.backup.error))}</div>` : ""}</td>
-      <td>${stt === "failed" ? `<button class="btn" data-bkretry="${esc(r.project)}">Try again</button>` : ""}</td></tr>`;
+      <td style="min-width:200px">${gvCell(r)}</td>
+      <td>${stt === "failed" ? `<button class="btn" data-bkretry="${esc(r.project)}">Try again</button>` : gvAction(r)}</td></tr>`;
   }).join("")}</table></div>`;
 }
 document.addEventListener("click", e => { const b = e.target.closest("[data-bkretry]"); if (b) retryBackup(b.dataset.bkretry); });
+function gvCell(r) {
+  const g = r.gverify || {};
+  if (r.dropboxClearedAt) return `<span class="ok">✓ ${(g.files || 0).toLocaleString()} files match</span><div style="font-size:12px;color:var(--muted)">Cleared from Dropbox ${when(r.dropboxClearedAt)}</div>`;
+  if ((r.backup || {}).status !== "done") return `<span style="color:var(--muted);font-size:12px">After the backup</span>`;
+  if (g.status === "passed") return `<span class="ok">✓ All ${g.files.toLocaleString()} files match</span>`;
+  if (g.status === "failed") return `<span style="color:var(--bad);font-size:12px">${esc(g.error || "Didn't match")}</span>`;
+  if (g.status === "checking") {
+    const a = latestJob("gvsrc", "dropbox", r.project), s = a ? st.stats.get(a.group) || {} : {}, tot = r.size.destination.bytes || 0, done = s.bytes || 0;
+    return `<div class="prog" style="height:6px"><i style="width:${tot ? Math.min(100, done / tot * 100).toFixed(1) : 0}%"></i></div><div style="font-size:12px;color:var(--muted);margin-top:4px">Fingerprinting · ${fmtB(done)} of ${fmtB(tot)} read back</div>`;
+  }
+  return `<span style="color:var(--muted);font-size:12px">Queued</span>`;
+}
+function gvAction(r) {
+  const g = r.gverify || {};
+  if (r.dropboxClearedAt) return "";
+  if (g.status === "failed") return `<button class="btn" data-gvretry="${esc(r.project)}">Check again</button>`;
+  if (g.status !== "passed") return "";
+  if (!r.confirmedAt) return `<span style="font-size:12px;color:var(--muted)">Remove from LucidLink first</span>`;
+  return `<button class="btn" data-dbxclear="${esc(r.project)}">Clear from Dropbox</button>`;
+}
 function renderCost(m, usedTB) {
   const d$ = n => "$" + n.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
   const ll = tb => tb * m.llPerTBmo * 12, dbx = tb => tb * m.dbxPerTBmo * 12;
@@ -1285,7 +1411,7 @@ function cardHtml(it) {
   const copy = latestJob("copy", lane, name);
   const copyErr = state === "attention" && !rep && copy?.status.error ? copy.status.error : "";
   return `<div class="card ${state}" data-lane="${lane}" data-name="${esc(name)}">
-    <div class="ctop"><span class="pname">${esc(name)}</span><span class="dest">→ ${esc(LANES[lane])}</span>
+    <div class="ctop"><span class="pname">${esc(name)}${srcTag(lane, name)}</span><span class="dest">→ ${esc(LANES[lane])}</span>
       <span class="badge b-${state}">${LABEL[state] || state}</span><div class="cact">${btns.join("")}</div></div>
     ${state === "paused" || state === "attention" ? "" : `<div class="steps">${steps}</div>`}
     ${body}${rep?.incError ? `<div class="err">${esc(rep.incError)} The rest of the project is still verified.</div>` : ""}${err || copyErr ? `<div class="err">${esc(friendlyErr(err || copyErr))}</div>` : ""}</div>`;
@@ -1460,7 +1586,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.24";
+const PAGE_VERSION = "1.25";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

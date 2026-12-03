@@ -31,7 +31,7 @@ BW="$(plutil -extract bwlimit raw -o - "$SUP/settings.json" 2>/dev/null)"
 # (Full Disk Access) apply to rclone itself.
 ARGS=("$RCLONE" rcd
   --rc-addr "127.0.0.1:$PORT" --rc-user zr --rc-pass "$PASS"
-  --rc-files "$UI" --rc-serve --rc-job-expire-duration 2h
+  --rc-files "$UI" --rc-serve --rc-job-expire-duration 2h --max-stats-groups 100000
   --bwlimit "$BW" --transfers 8 --checkers 16
   --dropbox-batch-mode async --dropbox-batch-size 1000 --dropbox-chunk-size 64Mi
   --drive-chunk-size 16Mi --drive-stop-on-upload-limit

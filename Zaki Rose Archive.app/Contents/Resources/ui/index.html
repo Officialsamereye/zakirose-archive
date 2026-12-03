@@ -407,7 +407,15 @@ async function uploadText(fs, filename, text, type = "application/json") {
 
 /* jobs we started, remembered across reloads (rclone keeps finished results ~2h) */
 function loadJobs() { try { return JSON.parse(localStorage.getItem("zra.jobs") || "[]"); } catch { return []; } }
-function saveJobs() { try { localStorage.setItem("zra.jobs", JSON.stringify(st.jobs.slice(-200), (k, v) => k === "hashsum" && Array.isArray(v) ? null : v)); } catch {} }
+// Never drop a job the pipeline still relies on: anything running, and the latest job of each kind for each
+// project. Losing those made a project look brand new on reload, so its copy and fingerprint check restarted.
+function keptJobs() {
+  const latest = new Map();
+  for (const j of st.jobs) { const k = j.kind + "|" + j.lane + "|" + j.name, o = latest.get(k); if (!o || newer(j, o)) latest.set(k, j); }
+  const tail = new Set(st.jobs.slice(-200));
+  return st.jobs.filter(j => tail.has(j) || latest.get(j.kind + "|" + j.lane + "|" + j.name) === j || (j.status && !j.status.finished && !j.lost));
+}
+function saveJobs() { try { localStorage.setItem("zra.jobs", JSON.stringify(keptJobs(), (k, v) => k === "hashsum" && Array.isArray(v) ? null : v)); } catch {} }
 async function startJob(kind, lane, name, path, params) {
   const group = `zra|${kind}|${lane}|${name}`;
   await rc("core/stats-delete", {group}).catch(() => {}); // fresh counters for each run
@@ -1586,7 +1594,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.25";
+const PAGE_VERSION = "1.26";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

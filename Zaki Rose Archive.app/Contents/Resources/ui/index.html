@@ -166,12 +166,13 @@ td{padding:10px;border-bottom:1px solid var(--line)}
 .disks button{border:1px solid var(--line2);background:var(--panel2);border-radius:8px;padding:5px 10px;font:12px var(--mono)}
 .disks button:hover{border-color:var(--rose2);color:var(--cream)}
 @media (max-width:900px){.kpis{grid-template-columns:1fr 1fr}.verdict{grid-template-columns:1fr}}
+  .brand .ver{margin-left:10px;font-size:11px;opacity:.5;letter-spacing:.04em}
 </style>
 </head>
 <body>
 <header>
   <div class="bar">
-    <div class="brand"><span class="zr">zakirose</span><span class="ar">Archive</span></div>
+    <div class="brand"><span class="zr">zakirose</span><span class="ar">Archive</span><span class="ver" id="ver"></span></div>
     <span class="pill" id="speedPill" title="Live transfer speed and current limit">— </span>
     <span class="pill"><span class="dot" id="engDot"></span><span id="engTxt">Connecting…</span></span>
     <button class="iconbtn" id="openSettings">Settings</button>
@@ -1459,7 +1460,8 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.23";
+const PAGE_VERSION = "1.24";
+document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }
   if (st.env.appVersion && PAGE_VERSION.indexOf("__") !== 0 && st.env.appVersion !== PAGE_VERSION && new URLSearchParams(location.search).get("v") !== st.env.appVersion) {

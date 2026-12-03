@@ -953,11 +953,14 @@ function friendlyErr(msg) {
 async function watchdog() {
   st.wd = st.wd || new Map();
   for (const j of st.jobs.filter(j => ["copy", "backup", "bkearly"].includes(j.kind) && !j.status.finished)) {
-    const k = j.id + "@" + j.exec, b = (st.stats.get(j.group) || {}).bytes || 0, w = st.wd.get(k);
+    const g = await rc("core/stats", {group: j.group}).catch(() => null);
+    if (!g) continue; // can't read progress right now; never restart on missing data
+    const b = (g.bytes || 0) + (g.transferring || []).reduce((a, t) => a + (t.bytes || 0), 0) + (g.checks || 0);
+    const k = j.id + "@" + j.exec, w = st.wd.get(k);
     if (!w || w.bytes !== b) { st.wd.set(k, {bytes: b, since: Date.now()}); continue; }
-    if (Date.now() - w.since < 20 * 60e3 || st.busy.has("wd|" + k)) continue;
+    if (Date.now() - w.since < 60 * 60e3 || st.busy.has("wd|" + k)) continue;
     st.busy.add("wd|" + k);
-    log(`${j.name}: no progress for 20 minutes; restarting it`, "e");
+    log(`${j.name}: no progress for 60 minutes; restarting it`, "e");
     try {
       await rc("job/stop", {jobid: j.id}).catch(() => {});
       let done = false;
@@ -1453,7 +1456,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.21";
+const PAGE_VERSION = "1.22";
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }
   if (st.env.appVersion && PAGE_VERSION.indexOf("__") !== 0 && st.env.appVersion !== PAGE_VERSION && new URLSearchParams(location.search).get("v") !== st.env.appVersion) {

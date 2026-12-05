@@ -814,6 +814,23 @@ async function probeGoogle() {
     log("Google Drive is accepting uploads again; resuming backups", "g");
   } else { st.bkProbeMsg = `Google Drive still refusing uploads (tested ${new Date().toLocaleTimeString([], {hour: "numeric", minute: "2-digit"})}). Testing again every 30 min.`; }
 }
+st.gWatch = {};
+async function googleWatch(r) {
+  const w = st.gWatch[r.project] || (st.gWatch[r.project] = {}); w.checking = true;
+  try {
+    const z = await rc("operations/size", {fs: join(backupFs(), r.project), _filter: FILTER}).catch(() => ({bytes: 0, count: 0}));
+    const exp = r.size.destination, seen = w.at !== undefined, grew = seen && z.bytes > w.bytes;
+    Object.assign(w, {bytes: z.bytes, count: z.count, at: Date.now()});
+    w.state = z.count >= exp.count && z.bytes >= exp.bytes ? "complete" : grew ? "active" : seen ? "idle" : "unknown";
+    if (w.state === "active" && !w.told) { w.told = true; log(`${r.project}: another computer is sending it to Google Drive; moving on to the next project`); }
+  } finally { w.checking = false; }
+}
+async function markGoogleDone(r) {
+  const w = st.gWatch[r.project] || {};
+  r.backup = {...(r.backup || {}), status: "done", by: "another computer", finishedAt: new Date().toISOString(), size: {source: r.size.destination, destination: {bytes: w.bytes, count: w.count}}, error: null};
+  await writeReport("dropbox", r);
+  log(`${r.project}: Google Drive has every file (sent from another computer); fingerprint check is next`, "g");
+}
 async function advanceBackups() {
   if (!bkReady()) return;
   if (bwSpent() && !st.jobs.some(j => isBk(j) && !j.status.finished)) { await probeGoogle(); if (bwSpent()) return; }
@@ -828,7 +845,12 @@ async function advanceBackups() {
     if (b.status === "done") continue;
     if (j && j.status.finished && b.job !== j.id + "@" + j.exec) { run(key, () => finishBackup(r, j)); continue; }
     if (j && !j.status.finished) continue;
-    if (running || b.status === "failed") continue;
+    if (running || (b.status === "failed" && !/match/i.test(b.error || ""))) continue; // a count mismatch may just be duplicates: look again
+    // Is another computer (the cloud server) already filling Google for this project? Look twice, 10 minutes apart.
+    const w = st.gWatch[r.project];
+    if (!w || (!w.checking && Date.now() - (w.at || 0) > 10 * 60e3)) run("gw|" + r.project, () => googleWatch(r));
+    if (w && w.state === "complete") { run(key, () => markGoogleDone(r)); continue; }
+    if (!w || w.state !== "idle") continue; // being sent elsewhere, or still finding out: move on to the next project
     if (bwSpent()) continue; // wait for the next 24-hour window
     running = true; run(key, () => startBackup(r));
   }
@@ -892,6 +914,7 @@ async function gvFinish(r, a, b) {
     counts: {missing: missing.length, differ: differ.length, unhashed: unhashed.length},
     error: err ? err : short ? `Dropbox listed ${A.size.toLocaleString()} files but ${expect.toLocaleString()} were verified from LucidLink.` : missing.length ? `${missing.length.toLocaleString()} file(s) missing in Google Drive.` : differ.length ? `${differ.length.toLocaleString()} file(s) differ in Google Drive.` : unhashed.length ? `${unhashed.length.toLocaleString()} file(s) had no fingerprint to compare.` : null};
   a.status.output = null; b.status.output = null; saveJobs();
+  if (!ok && !err && !differ.length && (missing.length || short)) { r.backup = {...(r.backup || {}), status: "queued"}; delete st.gWatch[r.project]; } // files still to send: resume
   await writeReport("dropbox", r);
   ok ? notify("Google verified", `${r.project}: all ${A.size.toLocaleString()} files match Dropbox.`) : notify("Google check needs attention", r.project);
   log(`${r.project}: Google Drive fingerprint check ${ok ? "passed (" + A.size.toLocaleString() + " files)" : "failed: " + r.gverify.error}`, ok ? "g" : "e");
@@ -1098,7 +1121,7 @@ async function finishBackup(r, j) {
   const dst = b.dest || join(backupFs(), r.project);
   if (j.status.success) {
     const [a, d] = await Promise.all([rc("operations/size", {fs: join(laneFs("dropbox"), r.project), _filter: FILTER}), rc("operations/size", {fs: dst, _filter: FILTER})]);
-    const ok = a.count === d.count && a.bytes === d.bytes;
+    const ok = d.count >= a.count && d.bytes >= a.bytes; // Google can hold duplicate copies; the fingerprint check compares file by file
     Object.assign(b, {status: ok ? "done" : "failed", finishedAt: new Date().toISOString(), size: {source: a, destination: d}, error: ok ? null : "File count or size in Google Drive doesn't match Dropbox."});
     ok ? notify("Backed up", `${r.project} is now also in Google Drive.`) : notify("Backup needs attention", r.project);
     log(`${r.project}: Google Drive backup ${ok ? "complete" : "didn't match"}`, ok ? "g" : "e");
@@ -1442,11 +1465,12 @@ function renderBackups() {
   if (!reps.length && !earlyRows) { $("#bkList").innerHTML = `<div class="empty" style="padding:22px">Projects show up here once they're verified in Dropbox.</div>`; return; }
   const LBL = {copying: ["Copying", "b-transferring"], done: ["Backed up", "b-ready"], failed: ["Needs attention", "b-attention"], waiting: ["Waiting for next batch", "b-paused"], queued: ["Queued", "b-queued"]};
   $("#bkList").innerHTML = `<div class="tablewrap"><table><tr><th>Project</th><th>Size</th><th>Status</th><th>Progress</th><th>Google check</th><th></th></tr>${earlyRows}${reps.map(r => {
-    const stt = bkState(r), j = latestJob("backup", "dropbox", r.project), total = r.size.destination.bytes;
+    const stt = bkState(r), j = latestJob("backup", "dropbox", r.project), total = r.size.destination.bytes, gw = st.gWatch[r.project];
     const live = stt === "copying" ? (st.stats.get(j.group) || {}) : null;
-    const done = stt === "done" ? total : Math.min(total, ((r.backup || {}).bytesSent || 0) + (live ? live.bytes || 0 : 0));
+    const ext = stt !== "done" && stt !== "copying" && gw && gw.state === "active";
+    const done = stt === "done" ? total : ext ? Math.min(total, gw.bytes || 0) : Math.min(total, ((r.backup || {}).bytesSent || 0) + (live ? live.bytes || 0 : 0));
     const speed = live ? (live.transferring || []).reduce((a, t) => a + (t.speedAvg || 0), 0) : 0;
-    return `<tr><td>${esc(r.project)}</td><td>${fmtB(total)}</td><td><span class="badge ${LBL[stt][1]}">${LBL[stt][0]}</span></td>
+    return `<tr><td>${esc(r.project)}</td><td>${fmtB(total)}</td><td><span class="badge ${ext ? "b-transferring" : LBL[stt][1]}">${ext ? "Cloud server sending" : LBL[stt][0]}</span></td>
       <td style="min-width:220px"><div class="prog" style="height:6px"><i style="width:${total ? (done / total * 100).toFixed(1) : 0}%"></i></div>
       <div style="font-size:12px;color:var(--muted);margin-top:4px">${stt === "done" ? `✓ ${(r.backup.size?.destination.count || 0).toLocaleString()} file${r.backup.size?.destination.count === 1 ? "" : "s"} match${r.backup.size?.destination.count === 1 ? "es" : ""} Dropbox` : `${fmtB(done)} of ${fmtB(total)}${speed ? ` · ${fmtB(speed)}/s` : ""}`}</div>
       ${stt === "failed" && r.backup.error ? `<div style="font-size:12px;color:var(--bad);margin-top:4px">${esc(friendlyErr(r.backup.error))}</div>` : ""}</td>
@@ -1769,7 +1793,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.31";
+const PAGE_VERSION = "1.32";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

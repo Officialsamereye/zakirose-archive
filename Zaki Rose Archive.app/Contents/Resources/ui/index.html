@@ -371,7 +371,7 @@ const DEFAULTS = {
   // More LucidLink drop folders that feed the same Dropbox archive (e.g. the Gold share).
   extraDrops: {dropbox: ["/Volumes/zakirose/gold/DropboxArchive"]},
   // Client storage chargeback: projects are found in these folders, or by name anywhere on the shares.
-  clients: [{id: "imt", name: "IMT / State Farm", folders: ["/Volumes/blue/IMT", "/Volumes/blue/IMT/State_Farm"], match: "IMT|State.?Farm|Gamerhood|GTAxSF|runDisney"}],
+  clients: [{id: "imt", name: "IMT / State Farm", folders: ["/Volumes/blue/IMT", "/Volumes/blue/IMT/State_Farm"], match: "IMT|State.?Farm|Gamerhood|GTAxSF|runDisney", allArchived: true}],
   clientBins: {}, clientMarkup: {pct: 30, on: true}
 };
 
@@ -491,6 +491,7 @@ async function loadSettings() {
   let s = {};
   try { const r = await afetch(serveUrl(st.env.supportDir, "settings.json"), {cache: "no-store"}); if (r.ok) s = await r.json(); } catch {}
   if (s.money && s.money.v !== 2) delete s.money; // old yearly model → new monthly model
+  if (Array.isArray(s.clients)) for (const c of s.clients) if (c.id === "imt" && c.allArchived === undefined) c.allArchived = true; // IMT is billed for everything archived
   st.settings = deepMerge(structuredClone(DEFAULTS), s);
 }
 function deepMerge(a, b) { for (const k in b) a[k] = b[k] && typeof b[k] === "object" && !Array.isArray(b[k]) ? deepMerge(a[k] || {}, b[k]) : b[k]; return a; }
@@ -943,7 +944,7 @@ async function clientsScan(force) {
     for (const rp of st.reports.dropbox.values()) {
       if (!rp.confirmedAt) continue;
       const live = rp.dropboxClearedAt ? "Google Drive" : "Dropbox";
-      if (re.test(rp.project)) { found.set(rp.project, {name: rp.project, where: "archive", live, bytes: rp.size.source.bytes, count: rp.size.source.count}); continue; }
+      if (c.allArchived || re.test(rp.project)) { found.set(rp.project, {name: rp.project, where: "archive", live, bytes: rp.size.source.bytes, count: rp.size.source.count}); continue; }
       const sub = {};
       for (const [path, v] of Object.entries(rp.files || {})) { const top = path.split("/")[0]; if (path.includes("/") && re.test(top)) { sub[top] = sub[top] || {b: 0, n: 0}; sub[top].b += v[0]; sub[top].n++; } }
       for (const [n, v] of Object.entries(sub)) found.set(n, {name: n, where: "archive", live, bytes: v.b, count: v.n});
@@ -1737,7 +1738,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.28";
+const PAGE_VERSION = "1.29";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

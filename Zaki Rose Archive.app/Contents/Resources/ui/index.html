@@ -112,6 +112,7 @@ header{position:sticky;top:0;z-index:20;background:rgba(19,25,44,.9);backdrop-fi
 .where.gold{color:#e8c26a}.where.arch{color:var(--info)}
 .flash{animation:flash .9s ease}@keyframes flash{0%{background:rgba(242,194,107,.35)}100%{background:transparent}}
 .mk{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--muted)}.mk input{width:auto}
+.clview{width:auto;font-weight:700;font-size:16px;border-radius:999px;padding:8px 14px}.clsel{width:auto;padding:5px 10px;font-size:13px;border-radius:999px}
 .err{margin-top:10px;font-size:12.5px;color:var(--bad);background:var(--badbg);border-radius:8px;padding:8px 10px}
 
 .empty{border:1px dashed var(--line2);border-radius:16px;padding:34px;text-align:center;color:var(--muted)}
@@ -218,7 +219,7 @@ td{padding:10px;border-bottom:1px solid var(--line)}
   </div>
 
   <div class="sec">
-    <div class="sech"><h2>Clients</h2><span class="sub">Storage chargeback: put each project in a bin and see what to bill</span>
+    <div class="sech"><h2>Clients</h2><span class="sub">Every project, who it belongs to, and what to bill</span>
       <span class="grow"></span><button class="iconbtn" id="clRefresh">Re-measure</button></div>
     <div id="clients"></div>
   </div>
@@ -371,7 +372,15 @@ const DEFAULTS = {
   // More LucidLink drop folders that feed the same Dropbox archive (e.g. the Gold share).
   extraDrops: {dropbox: ["/Volumes/zakirose/gold/DropboxArchive"]},
   // Client storage chargeback: projects are found in these folders, or by name anywhere on the shares.
-  clients: [{id: "imt", name: "IMT / State Farm", folders: ["/Volumes/blue/IMT", "/Volumes/blue/IMT/State_Farm"], match: "IMT|State.?Farm|Gamerhood|GTAxSF|runDisney", allArchived: true}],
+  clients: [
+    {id: "imt", name: "IMT / State Farm", folders: ["IMT"], match: "IMT|State.?Farm|Gamerhood|\\bGH\\d|GTAxSF|runDisney|Vizient"},
+    {id: "triumph", name: "Triumph", folders: ["Triumph"], match: "Triumph"},
+    {id: "525", name: "525 Rosario", folders: ["525Rosario"], match: "_525_|525Rosario|Messi"},
+    {id: "mybookie", name: "MyBookie", folders: [], match: "MyBookie"},
+    {id: "chaser", name: "Chaser", folders: [], match: "Chase.?Water|Chaser"}],
+  // Folders on a share that hold one project per subfolder.
+  groupFolders: ["525Rosario", "Fanatics", "IMT", "IMT/State_Farm", "Triumph", "ZakiRose", "Sizzles", "JD_Creative", "Ricardo", "MessyMiddle", "Motion"],
+  projectClient: {},
   clientBins: {}, clientMarkup: {pct: 30, on: true}
 };
 
@@ -491,7 +500,7 @@ async function loadSettings() {
   let s = {};
   try { const r = await afetch(serveUrl(st.env.supportDir, "settings.json"), {cache: "no-store"}); if (r.ok) s = await r.json(); } catch {}
   if (s.money && s.money.v !== 2) delete s.money; // old yearly model → new monthly model
-  if (Array.isArray(s.clients)) for (const c of s.clients) if (c.id === "imt" && c.allArchived === undefined) c.allArchived = true; // IMT is billed for everything archived
+  if (Array.isArray(s.clients) && s.clients.some(c => c.allArchived !== undefined || (c.folders || []).some(f => f.startsWith("/")))) delete s.clients; // old one-client setup
   st.settings = deepMerge(structuredClone(DEFAULTS), s);
 }
 function deepMerge(a, b) { for (const k in b) a[k] = b[k] && typeof b[k] === "object" && !Array.isArray(b[k]) ? deepMerge(a[k] || {}, b[k]) : b[k]; return a; }
@@ -919,92 +928,96 @@ document.addEventListener("click", e => {
 /* ---------- Clients: storage chargeback per project ---------- */
 let CL_SIZES = (() => { try { return JSON.parse(localStorage.getItem("zra.clsizes") || "{}"); } catch { return {}; } })();
 const clSave = () => { try { localStorage.setItem("zra.clsizes", JSON.stringify(CL_SIZES)); } catch {} };
-st.clProj = new Map(); st.clPrev = new Map();
+st.inv = []; st.clPrev = new Map(); st.clView = (() => { try { return localStorage.getItem("zra.clview") || "all"; } catch { return "all"; } })();
 function shareRoots() {
   const s = st.settings, roots = [];
-  if (s.lucidRoot) roots.push({share: shareOf(join(s.lucidRoot, "x")) || "blue", path: s.lucidRoot.replace(/\/$/, "")});
-  for (const x of (s.extraDrops || {}).dropbox || []) { const r = x.replace(/\/[^/]+\/?$/, ""); roots.push({share: shareOf(x), path: r}); }
+  if (s.lucidRoot) roots.push({share: baseName(s.lucidRoot.replace(/\/$/, "")) || "blue", path: s.lucidRoot.replace(/\/$/, "")});
+  for (const x of (s.extraDrops || {}).dropbox || []) roots.push({share: shareOf(x), path: x.replace(/\/[^/]+\/?$/, "")});
   return roots;
 }
+// Every project on every share, plus everything already archived. One row per project folder.
 async function clientsScan(force) {
-  const s = st.settings; if (!s.clients) return;
-  for (const c of s.clients) {
-    const re = new RegExp(c.match || "^$", "i"), found = new Map();
-    const add = (name, where, path) => { if (!found.has(name)) found.set(name, {name, where, path}); };
-    const folderSet = new Set((c.folders || []).map(f => f.replace(/\/$/, "")));
-    for (const f of folderSet) {
-      const share = f.split("/")[2] === "zakirose" ? f.split("/")[3] : f.split("/")[2];
-      for (const n of await listDirs(f).catch(() => [])) { const full = f + "/" + n; if (!folderSet.has(full) && !n.startsWith(".")) add(n, share, full); }
-    }
-    for (const r of shareRoots()) {
-      const lists = [r.path, ...[(s.dropPath || {}).dropbox, ...((s.extraDrops || {}).dropbox || [])].filter(d => d && d.startsWith(r.path + "/"))];
-      for (const dir of new Set(lists)) for (const n of await listDirs(dir).catch(() => [])) if (re.test(n) && !folderSet.has(dir + "/" + n)) add(n, r.share, dir + "/" + n);
-    }
-    // archived: confirmed reports, and client subfolders inside archived projects (from each report's file list)
-    for (const rp of st.reports.dropbox.values()) {
-      if (!rp.confirmedAt) continue;
-      const live = rp.dropboxClearedAt ? "Google Drive" : "Dropbox";
-      if (c.allArchived || re.test(rp.project)) { found.set(rp.project, {name: rp.project, where: "archive", live, bytes: rp.size.source.bytes, count: rp.size.source.count}); continue; }
-      const sub = {};
-      for (const [path, v] of Object.entries(rp.files || {})) { const top = path.split("/")[0]; if (path.includes("/") && re.test(top)) { sub[top] = sub[top] || {b: 0, n: 0}; sub[top].b += v[0]; sub[top].n++; } }
-      for (const [n, v] of Object.entries(sub)) found.set(n, {name: n, where: "archive", live, bytes: v.b, count: v.n});
-    }
-    st.clProj.set(c.id, [...found.values()]);
-    for (const p of found.values()) if (p.path) {
-      const z = CL_SIZES[p.path];
-      if (force || !z || Date.now() - z.at > 12 * 3600e3) {
-        try { const r = await rc("operations/size", {fs: p.path, _filter: FILTER}); CL_SIZES[p.path] = {bytes: r.bytes, count: r.count, at: Date.now()}; clSave(); render(); } catch {}
-      }
+  const s = st.settings, inv = new Map(), groups = s.groupFolders || [];
+  const drops = [(s.dropPath || {}).dropbox, ...((s.extraDrops || {}).dropbox || [])].filter(Boolean).map(d => d.replace(/\/$/, ""));
+  const add = (name, share, path, group) => { if (!inv.has(name)) inv.set(name, {name, share, path, group, where: "lucid"}); };
+  for (const r of shareRoots()) {
+    for (const n of await listDirs(r.path).catch(() => [])) {
+      const full = r.path + "/" + n;
+      if (n.startsWith(".") || drops.includes(full) || /GoogleDriveBackup|ForGoogleDrive/.test(n)) continue;
+      if (groups.includes(n)) {
+        for (const c of await listDirs(full).catch(() => [])) if (!c.startsWith(".") && !groups.includes(n + "/" + c)) add(c, r.share, full + "/" + c, n);
+        for (const g of groups.filter(g => g.startsWith(n + "/"))) for (const c of await listDirs(r.path + "/" + g).catch(() => [])) if (!c.startsWith(".")) add(c, r.share, r.path + "/" + g + "/" + c, g);
+      } else add(n, r.share, full, "");
     }
   }
-  render();
+  for (const d of drops) for (const n of await listDirs(d).catch(() => [])) if (!n.startsWith(".")) { inv.delete(n); add(n, shareOf(d), d + "/" + n, "archiving"); }
+  for (const rp of st.reports.dropbox.values()) {
+    if (!rp.confirmedAt) continue;
+    inv.set(rp.project, {name: rp.project, where: "archive", live: rp.dropboxClearedAt ? "Google Drive" : "Dropbox", bytes: rp.size.source.bytes, count: rp.size.source.count});
+  }
+  st.inv = [...inv.values()]; render();
+  const todo = st.inv.filter(p => p.path && (force || !CL_SIZES[p.path] || Date.now() - CL_SIZES[p.path].at > 12 * 3600e3));
+  for (let i = 0; i < todo.length; i += 4) {
+    await Promise.all(todo.slice(i, i + 4).map(p => rc("operations/size", {fs: p.path, _filter: FILTER}).then(r => { CL_SIZES[p.path] = {bytes: r.bytes, count: r.count, at: Date.now()}; }).catch(() => {})));
+    clSave(); render();
+  }
 }
-function clRows(c) {
+function clientOf(p) {
+  const s = st.settings, man = (s.projectClient || {})[p.name];
+  if (man !== undefined) return man;
+  for (const c of s.clients || []) {
+    if (p.group && (c.folders || []).some(f => p.group === f || p.group.startsWith(f + "/"))) return c.id;
+    if (c.match && new RegExp(c.match, "i").test(p.name)) return c.id;
+  }
+  return "";
+}
+function clRows(view) {
   const s = st.settings, m = s.money, mk = s.clientMarkup || {pct: 30, on: true};
-  return (st.clProj.get(c.id) || []).map(p => {
+  return st.inv.map(p => {
     const z = p.path ? CL_SIZES[p.path] : {bytes: p.bytes, count: p.count};
-    const tb = TB(z && z.bytes), bin = (s.clientBins || {})[p.name] || (p.where === "archive" ? "dropbox" : "lucidlink");
-    const rate = bin === "lucidlink" ? m.llPerTBmo : m.dbxPerTBmo, cost = tb * rate, zr = cost * mk.pct / 100;
-    const diff = tb * (m.llPerTBmo - m.dbxPerTBmo);
-    return {...p, size: z, tb, bin, cost, zr, price: cost + (mk.on ? zr : 0), saved: bin === "dropbox" ? diff : 0, premium: bin === "lucidlink" ? diff : 0};
-  }).sort((a, b) => b.tb - a.tb);
+    const client = clientOf(p), tb = TB(z && z.bytes);
+    const bin = (s.clientBins || {})[p.name] || (p.where === "archive" ? "dropbox" : "lucidlink");
+    const cost = tb * (bin === "lucidlink" ? m.llPerTBmo : m.dbxPerTBmo), zr = cost * mk.pct / 100, diff = tb * (m.llPerTBmo - m.dbxPerTBmo);
+    return {...p, client, size: z, tb, bin, cost, zr, price: cost + (mk.on ? zr : 0), saved: bin === "dropbox" ? diff : 0, premium: bin === "lucidlink" ? diff : 0};
+  }).filter(r => view === "all" || r.client === (view === "none" ? "" : view)).sort((a, b) => b.tb - a.tb);
 }
 function renderClients() {
   const s = st.settings; if (!s.clients || !$("#clients")) return;
-  const mk = s.clientMarkup || {pct: 30, on: true};
+  if ($("#clients").contains(document.activeElement) && document.activeElement.tagName === "SELECT") return; // don't redraw under an open menu
+  const mk = s.clientMarkup || {pct: 30, on: true}, view = st.clView, cl = s.clients;
   const d$ = n => "$" + (n || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
   const fl = (k, v) => { const prev = st.clPrev.get(k); st.clPrev.set(k, v); return prev !== undefined && prev !== v ? " flash" : ""; };
-  $("#clients").innerHTML = s.clients.map(c => {
-    const rows = clRows(c), sum = k => rows.reduce((a, r) => a + r[k], 0);
-    const tbLL = rows.filter(r => r.bin === "lucidlink").reduce((a, r) => a + r.tb, 0), tbDB = rows.filter(r => r.bin === "dropbox").reduce((a, r) => a + r.tb, 0);
-    const cost = sum("cost"), zr = sum("zr"), price = sum("price");
-    const measuring = rows.some(r => r.path && !r.size);
-    return `<div class="cl"><div class="cl-h"><h3>${esc(c.name)}</h3><span class="where">${rows.length} projects</span>
-      <span class="grow" style="flex:1"></span>
+  const rows = clRows(view), sum = k => rows.reduce((a, r) => a + r[k], 0);
+  const tbLL = rows.filter(r => r.bin === "lucidlink").reduce((a, r) => a + r.tb, 0), tbDB = rows.filter(r => r.bin === "dropbox").reduce((a, r) => a + r.tb, 0);
+  const name = view === "all" ? "All clients" : view === "none" ? "Unassigned" : (cl.find(c => c.id === view) || {}).name || view;
+  const count = id => st.inv.filter(p => clientOf(p) === id).length;
+  const opts = `<option value="all"${view === "all" ? " selected" : ""}>All projects (${st.inv.length})</option>` + cl.map(c => `<option value="${esc(c.id)}"${view === c.id ? " selected" : ""}>${esc(c.name)} (${count(c.id)})</option>`).join("") + `<option value="none"${view === "none" ? " selected" : ""}>Unassigned (${count("")})</option>`;
+  const pick = r => `<select class="clsel" data-clpick="${esc(r.name)}"><option value="">Unassigned</option>${cl.map(c => `<option value="${esc(c.id)}"${r.client === c.id ? " selected" : ""}>${esc(c.name)}</option>`).join("")}</select>`;
+  const price = sum("price"), cost = sum("cost"), zr = sum("zr"), measuring = rows.filter(r => r.path && !r.size).length;
+  $("#clients").innerHTML = `<div class="cl"><div class="cl-h"><select id="clView" class="clview">${opts}</select>
+      <button class="btn" id="clAdd">Add client</button><span class="grow" style="flex:1"></span>
       <label class="mk"><input type="checkbox" data-clmk ${mk.on ? "checked" : ""}> Bill ZR ${mk.pct}% markup</label>
-      <button class="btn" data-clinv="${esc(c.id)}">Export invoice</button></div>
-      <div class="cl-k">
-        <div class="k hero"><div class="l">Bill monthly</div><div class="v${fl(c.id + "|price", price.toFixed(2))}">${d$(price)}</div><div class="s">${mk.on ? `includes ZR ${mk.pct}%` : "at cost"}</div></div>
-        <div class="k"><div class="l">Storage cost</div><div class="v${fl(c.id + "|cost", cost.toFixed(2))}">${d$(cost)}</div><div class="s">with ZR ${mk.pct}%: ${d$(cost + zr)}</div></div>
-        <div class="k"><div class="l">ZR ${mk.pct}%</div><div class="v">${d$(zr)}</div><div class="s">${mk.on ? "on the invoice" : "not billed"}</div></div>
-        <div class="k"><div class="l">Saved / mo</div><div class="v v-save${fl(c.id + "|saved", sum("saved").toFixed(2))}">${d$(sum("saved"))}</div><div class="s">${tbDB.toFixed(2)} TB in Dropbox</div></div>
-        <div class="k"><div class="l">Edit-ready premium</div><div class="v v-prem${fl(c.id + "|prem", sum("premium").toFixed(2))}">${d$(sum("premium"))}</div><div class="s">${tbLL.toFixed(2)} TB on LucidLink</div></div>
-      </div>
-      <div class="tablewrap"><table><tr><th>Project</th><th>Now</th><th>Size</th><th>Bin</th><th>Cost / mo</th><th>Bill / mo</th><th></th></tr>
-      ${rows.map(r => `<tr><td>${esc(r.name)}</td>
-        <td><span class="where ${r.where === "archive" ? "arch" : r.where === "gold" ? "gold" : ""}">${r.where === "archive" ? esc(r.live || "Dropbox") : "LucidLink · " + esc(r.where)}</span></td>
-        <td>${r.size ? (r.tb >= 0.1 ? r.tb.toFixed(2) + " TB" : fmtB(r.size.bytes)) : '<span style="color:var(--muted)">measuring…</span>'}</td>
-        <td><span class="seg"><button class="ll ${r.bin === "lucidlink" ? "on" : ""}" data-clbin="${esc(r.name)}|lucidlink">LucidLink</button><button class="db ${r.bin === "dropbox" ? "on" : ""}" data-clbin="${esc(r.name)}|dropbox">${esc(r.where === "archive" ? (r.live || "Dropbox") : "Dropbox")}</button></span></td>
-        <td class="${fl(c.id + "|c|" + r.name, r.cost.toFixed(2)).trim()}">${d$(r.cost)}</td>
-        <td><b>${d$(r.price)}</b></td>
-        <td style="font-size:12.5px">${r.bin === "dropbox" ? `<span class="v-save">saves ${d$(r.saved)}</span>` : `<span class="v-prem">+${d$(r.premium)} premium</span>`}</td></tr>`).join("")}
-      </table></div>
-      ${measuring ? `<div style="color:var(--muted);font-size:12.5px;margin-top:8px">Measuring project sizes on LucidLink…</div>` : ""}
-      <div style="color:var(--muted);font-size:12px;margin-top:8px">The bin is a pricing choice: nothing moves until you archive a project. New projects in ${(c.folders || []).map(f => esc(baseName(f))).join(", ")} show up on their own; sizes refresh twice a day.</div></div>`;
-  }).join("");
+      ${view !== "all" && view !== "none" ? `<button class="btn" data-clinv="${esc(view)}">Export invoice</button>` : ""}</div>
+    <div class="cl-k">
+      <div class="k hero"><div class="l">${view === "all" ? "Bill everyone monthly" : "Bill " + esc(name) + " monthly"}</div><div class="v${fl(view + "|price", price.toFixed(2))}">${d$(price)}</div><div class="s">${mk.on ? `includes ZR ${mk.pct}%` : "at cost"}</div></div>
+      <div class="k"><div class="l">Storage cost</div><div class="v${fl(view + "|cost", cost.toFixed(2))}">${d$(cost)}</div><div class="s">with ZR ${mk.pct}%: ${d$(cost + zr)}</div></div>
+      <div class="k"><div class="l">ZR ${mk.pct}%</div><div class="v">${d$(zr)}</div><div class="s">${mk.on ? "on the invoice" : "not billed"}</div></div>
+      <div class="k"><div class="l">Saved / mo</div><div class="v v-save${fl(view + "|saved", sum("saved").toFixed(2))}">${d$(sum("saved"))}</div><div class="s">${tbDB.toFixed(2)} TB in Dropbox / Google</div></div>
+      <div class="k"><div class="l">Edit-ready premium</div><div class="v v-prem${fl(view + "|prem", sum("premium").toFixed(2))}">${d$(sum("premium"))}</div><div class="s">${tbLL.toFixed(2)} TB on LucidLink</div></div>
+    </div>
+    <div class="tablewrap"><table><tr><th>Project</th>${view === "all" || view === "none" ? "<th>Client</th>" : ""}<th>Lives on</th><th>Size</th><th>Bin</th><th>Cost / mo</th><th>Bill / mo</th><th></th></tr>
+    ${rows.map(r => `<tr><td>${esc(r.name)}${r.group ? `<div style="font-size:12px;color:var(--faint)">${esc(r.group)}</div>` : ""}</td>
+      ${view === "all" || view === "none" ? `<td>${pick(r)}</td>` : ""}
+      <td><span class="where ${r.where === "archive" ? "arch" : r.share === "gold" ? "gold" : ""}">${r.where === "archive" ? esc(r.live) : "LucidLink · " + esc(r.share)}</span></td>
+      <td style="white-space:nowrap">${r.size ? (r.tb >= 0.1 ? r.tb.toFixed(2) + " TB" : fmtB(r.size.bytes)) : '<span style="color:var(--muted)">measuring…</span>'}</td>
+      <td><span class="seg"><button class="ll ${r.bin === "lucidlink" ? "on" : ""}" data-clbin="${esc(r.name)}|lucidlink">LucidLink</button><button class="db ${r.bin === "dropbox" ? "on" : ""}" data-clbin="${esc(r.name)}|dropbox">${esc(r.where === "archive" ? r.live : "Dropbox")}</button></span></td>
+      <td class="${fl(view + "|c|" + r.name, r.cost.toFixed(2)).trim()}" style="white-space:nowrap">${d$(r.cost)}</td><td style="white-space:nowrap"><b>${d$(r.price)}</b></td>
+      <td style="font-size:12.5px;white-space:nowrap">${r.bin === "dropbox" ? `<span class="v-save">saves ${d$(r.saved)}</span>` : `<span class="v-prem">+${d$(r.premium)}</span>`}</td></tr>`).join("")}
+    </table></div>
+    <div style="color:var(--muted);font-size:12.5px;margin-top:8px">${measuring ? `Measuring ${measuring} project${measuring > 1 ? "s" : ""} on LucidLink… ` : ""}Projects are matched to clients by folder and name; change any with its Client menu in All projects. The bin is a pricing choice: nothing moves until you archive a project.</div></div>`;
 }
 function exportInvoice(id) {
-  const s = st.settings, c = s.clients.find(x => x.id === id), rows = clRows(c), mk = s.clientMarkup || {};
+  const s = st.settings, c = s.clients.find(x => x.id === id), rows = clRows(id);
   const d$ = n => "$" + (n || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
   const total = rows.reduce((a, r) => a + r.price, 0), act = rows.filter(r => r.bin === "lucidlink"), arc = rows.filter(r => r.bin === "dropbox");
   const period = new Date().toLocaleDateString(undefined, {month: "long", year: "numeric"});
@@ -1026,10 +1039,19 @@ document.addEventListener("click", async e => {
   const b = e.target.closest("[data-clbin]");
   if (b) { const [n, bin] = b.dataset.clbin.split("|"); st.settings.clientBins = st.settings.clientBins || {}; st.settings.clientBins[n] = bin; render(); await saveSettings(); return; }
   const v = e.target.closest("[data-clinv]"); if (v) { exportInvoice(v.dataset.clinv); return; }
-  if (e.target.closest("#clRefresh")) { toast("Re-measuring client projects…"); clientsScan(true); }
+  if (e.target.closest("#clRefresh")) { toast("Re-measuring projects…"); clientsScan(true); return; }
+  if (e.target.closest("#clAdd")) {
+    const name = (prompt("New client name:") || "").trim(); if (!name) return;
+    const id = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "client" + Date.now();
+    const match = (prompt(`Folder or project names that belong to ${name} (optional, e.g. "Fanatics|FanCash"):`) || "").trim();
+    st.settings.clients.push({id, name, folders: [], match}); st.clView = id; try { localStorage.setItem("zra.clview", id); } catch {}
+    render(); await saveSettings();
+  }
 });
 document.addEventListener("change", async e => {
   if (e.target.matches("[data-clmk]")) { st.settings.clientMarkup = {...(st.settings.clientMarkup || {pct: 30}), on: e.target.checked}; render(); await saveSettings(); }
+  if (e.target.id === "clView") { st.clView = e.target.value; try { localStorage.setItem("zra.clview", st.clView); } catch {} e.target.blur(); render(); }
+  if (e.target.matches("[data-clpick]")) { st.settings.projectClient = st.settings.projectClient || {}; st.settings.projectClient[e.target.dataset.clpick] = e.target.value; e.target.blur(); render(); await saveSettings(); }
 });
 async function startEarly(name) {
   const w = bwNow(); if (!w.start) { w.start = Date.now(); await saveBw(); }
@@ -1738,7 +1760,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.29";
+const PAGE_VERSION = "1.30";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

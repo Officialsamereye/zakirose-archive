@@ -942,10 +942,11 @@ async function clientsScan(force) {
     // archived: confirmed reports, and client subfolders inside archived projects (from each report's file list)
     for (const rp of st.reports.dropbox.values()) {
       if (!rp.confirmedAt) continue;
-      if (re.test(rp.project)) { found.set(rp.project, {name: rp.project, where: "archive", bytes: rp.size.source.bytes, count: rp.size.source.count}); continue; }
+      const live = rp.dropboxClearedAt ? "Google Drive" : "Dropbox";
+      if (re.test(rp.project)) { found.set(rp.project, {name: rp.project, where: "archive", live, bytes: rp.size.source.bytes, count: rp.size.source.count}); continue; }
       const sub = {};
       for (const [path, v] of Object.entries(rp.files || {})) { const top = path.split("/")[0]; if (path.includes("/") && re.test(top)) { sub[top] = sub[top] || {b: 0, n: 0}; sub[top].b += v[0]; sub[top].n++; } }
-      for (const [n, v] of Object.entries(sub)) found.set(n, {name: n, where: "archive", bytes: v.b, count: v.n});
+      for (const [n, v] of Object.entries(sub)) found.set(n, {name: n, where: "archive", live, bytes: v.b, count: v.n});
     }
     st.clProj.set(c.id, [...found.values()]);
     for (const p of found.values()) if (p.path) {
@@ -990,9 +991,9 @@ function renderClients() {
       </div>
       <div class="tablewrap"><table><tr><th>Project</th><th>Now</th><th>Size</th><th>Bin</th><th>Cost / mo</th><th>Bill / mo</th><th></th></tr>
       ${rows.map(r => `<tr><td>${esc(r.name)}</td>
-        <td><span class="where ${r.where === "archive" ? "arch" : r.where === "gold" ? "gold" : ""}">${r.where === "archive" ? "archived" : esc(r.where)}</span></td>
+        <td><span class="where ${r.where === "archive" ? "arch" : r.where === "gold" ? "gold" : ""}">${r.where === "archive" ? esc(r.live || "Dropbox") : "LucidLink · " + esc(r.where)}</span></td>
         <td>${r.size ? (r.tb >= 0.1 ? r.tb.toFixed(2) + " TB" : fmtB(r.size.bytes)) : '<span style="color:var(--muted)">measuring…</span>'}</td>
-        <td><span class="seg"><button class="ll ${r.bin === "lucidlink" ? "on" : ""}" data-clbin="${esc(r.name)}|lucidlink">LucidLink</button><button class="db ${r.bin === "dropbox" ? "on" : ""}" data-clbin="${esc(r.name)}|dropbox">Dropbox</button></span></td>
+        <td><span class="seg"><button class="ll ${r.bin === "lucidlink" ? "on" : ""}" data-clbin="${esc(r.name)}|lucidlink">LucidLink</button><button class="db ${r.bin === "dropbox" ? "on" : ""}" data-clbin="${esc(r.name)}|dropbox">${esc(r.where === "archive" ? (r.live || "Dropbox") : "Dropbox")}</button></span></td>
         <td class="${fl(c.id + "|c|" + r.name, r.cost.toFixed(2)).trim()}">${d$(r.cost)}</td>
         <td><b>${d$(r.price)}</b></td>
         <td style="font-size:12.5px">${r.bin === "dropbox" ? `<span class="v-save">saves ${d$(r.saved)}</span>` : `<span class="v-prem">+${d$(r.premium)} premium</span>`}</td></tr>`).join("")}
@@ -1736,7 +1737,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.27";
+const PAGE_VERSION = "1.28";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

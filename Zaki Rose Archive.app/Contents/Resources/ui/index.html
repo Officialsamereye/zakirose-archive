@@ -98,6 +98,20 @@ header{position:sticky;top:0;z-index:20;background:rgba(19,25,44,.9);backdrop-fi
 .vbox .t{color:var(--muted);font-size:11px;letter-spacing:.1em;text-transform:uppercase}
 .vbox .r{margin-top:3px;font-weight:600}
 .ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+.cl{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:20px 22px;margin-bottom:16px}
+.cl-h{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.cl-h h3{margin:0;font-size:19px}
+.cl-k{display:grid;grid-template-columns:1.3fr 1fr 1fr 1fr 1fr;gap:12px;margin:16px 0}
+.cl-k .k{background:var(--panel2);border-radius:12px;padding:12px 14px}.cl-k .k .l{font-size:10.5px;letter-spacing:.13em;text-transform:uppercase;color:var(--muted)}
+.cl-k .k .v{font-size:22px;font-weight:700;margin-top:4px;letter-spacing:-.01em}.cl-k .k .s{font-size:12px;color:var(--muted)}
+.cl-k .k.hero{background:linear-gradient(135deg,var(--rose),#8e3520);color:#fff}.cl-k .k.hero .l,.cl-k .k.hero .s{color:rgba(255,255,255,.8)}
+.v-save{color:var(--ok)}.v-prem{color:#f0a070}
+.seg{display:inline-flex;background:var(--bg);border:1px solid var(--line2);border-radius:999px;padding:3px}
+.seg button{border:0;background:transparent;color:var(--muted);border-radius:999px;padding:4px 12px;font-size:12.5px;font-weight:600;transition:background .25s,color .25s}
+.seg button.on.ll{background:var(--rose);color:#fff}.seg button.on.db{background:#2f6fde;color:#fff}
+.where{font-size:11.5px;border-radius:999px;padding:2px 9px;font-weight:600;background:var(--panel2);color:var(--muted)}
+.where.gold{color:#e8c26a}.where.arch{color:var(--info)}
+.flash{animation:flash .9s ease}@keyframes flash{0%{background:rgba(242,194,107,.35)}100%{background:transparent}}
+.mk{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--muted)}.mk input{width:auto}
 .err{margin-top:10px;font-size:12.5px;color:var(--bad);background:var(--badbg);border-radius:8px;padding:8px 10px}
 
 .empty{border:1px dashed var(--line2);border-radius:16px;padding:34px;text-align:center;color:var(--muted)}
@@ -201,6 +215,12 @@ td{padding:10px;border-bottom:1px solid var(--line)}
   <div class="sec">
     <div class="sech"><h2>Cost</h2><span class="sub">LucidLink vs Dropbox, from the rates in Settings</span></div>
     <div id="cost"></div>
+  </div>
+
+  <div class="sec">
+    <div class="sech"><h2>Clients</h2><span class="sub">Storage chargeback: put each project in a bin and see what to bill</span>
+      <span class="grow"></span><button class="iconbtn" id="clRefresh">Re-measure</button></div>
+    <div id="clients"></div>
   </div>
 
   <div class="sec">
@@ -349,7 +369,10 @@ const DEFAULTS = {
   money: {v: 2, llPerTBmo: 46.04, llPlanTB: 45, dbxPerTBmo: 10, overPerTBmo: 80, discount: 1500},
   held: [], bwlimit: "",
   // More LucidLink drop folders that feed the same Dropbox archive (e.g. the Gold share).
-  extraDrops: {dropbox: ["/Volumes/zakirose/gold/DropboxArchive"]}
+  extraDrops: {dropbox: ["/Volumes/zakirose/gold/DropboxArchive"]},
+  // Client storage chargeback: projects are found in these folders, or by name anywhere on the shares.
+  clients: [{id: "imt", name: "IMT / State Farm", folders: ["/Volumes/blue/IMT", "/Volumes/blue/IMT/State_Farm"], match: "IMT|State.?Farm|Gamerhood|GTAxSF|runDisney"}],
+  clientBins: {}, clientMarkup: {pct: 30, on: true}
 };
 
 const st = {
@@ -891,6 +914,121 @@ document.addEventListener("click", e => {
   const c = e.target.closest("[data-dbxclear]"); if (c) clearDropbox(c.dataset.dbxclear);
   const g = e.target.closest("[data-gvretry]"); if (g) gvRetry(g.dataset.gvretry);
 });
+
+/* ---------- Clients: storage chargeback per project ---------- */
+let CL_SIZES = (() => { try { return JSON.parse(localStorage.getItem("zra.clsizes") || "{}"); } catch { return {}; } })();
+const clSave = () => { try { localStorage.setItem("zra.clsizes", JSON.stringify(CL_SIZES)); } catch {} };
+st.clProj = new Map(); st.clPrev = new Map();
+function shareRoots() {
+  const s = st.settings, roots = [];
+  if (s.lucidRoot) roots.push({share: shareOf(join(s.lucidRoot, "x")) || "blue", path: s.lucidRoot.replace(/\/$/, "")});
+  for (const x of (s.extraDrops || {}).dropbox || []) { const r = x.replace(/\/[^/]+\/?$/, ""); roots.push({share: shareOf(x), path: r}); }
+  return roots;
+}
+async function clientsScan(force) {
+  const s = st.settings; if (!s.clients) return;
+  for (const c of s.clients) {
+    const re = new RegExp(c.match || "^$", "i"), found = new Map();
+    const add = (name, where, path) => { if (!found.has(name)) found.set(name, {name, where, path}); };
+    const folderSet = new Set((c.folders || []).map(f => f.replace(/\/$/, "")));
+    for (const f of folderSet) {
+      const share = f.split("/")[2] === "zakirose" ? f.split("/")[3] : f.split("/")[2];
+      for (const n of await listDirs(f).catch(() => [])) { const full = f + "/" + n; if (!folderSet.has(full) && !n.startsWith(".")) add(n, share, full); }
+    }
+    for (const r of shareRoots()) {
+      const lists = [r.path, ...[(s.dropPath || {}).dropbox, ...((s.extraDrops || {}).dropbox || [])].filter(d => d && d.startsWith(r.path + "/"))];
+      for (const dir of new Set(lists)) for (const n of await listDirs(dir).catch(() => [])) if (re.test(n) && !folderSet.has(dir + "/" + n)) add(n, r.share, dir + "/" + n);
+    }
+    // archived: confirmed reports, and client subfolders inside archived projects (from each report's file list)
+    for (const rp of st.reports.dropbox.values()) {
+      if (!rp.confirmedAt) continue;
+      if (re.test(rp.project)) { found.set(rp.project, {name: rp.project, where: "archive", bytes: rp.size.source.bytes, count: rp.size.source.count}); continue; }
+      const sub = {};
+      for (const [path, v] of Object.entries(rp.files || {})) { const top = path.split("/")[0]; if (path.includes("/") && re.test(top)) { sub[top] = sub[top] || {b: 0, n: 0}; sub[top].b += v[0]; sub[top].n++; } }
+      for (const [n, v] of Object.entries(sub)) found.set(n, {name: n, where: "archive", bytes: v.b, count: v.n});
+    }
+    st.clProj.set(c.id, [...found.values()]);
+    for (const p of found.values()) if (p.path) {
+      const z = CL_SIZES[p.path];
+      if (force || !z || Date.now() - z.at > 12 * 3600e3) {
+        try { const r = await rc("operations/size", {fs: p.path, _filter: FILTER}); CL_SIZES[p.path] = {bytes: r.bytes, count: r.count, at: Date.now()}; clSave(); render(); } catch {}
+      }
+    }
+  }
+  render();
+}
+function clRows(c) {
+  const s = st.settings, m = s.money, mk = s.clientMarkup || {pct: 30, on: true};
+  return (st.clProj.get(c.id) || []).map(p => {
+    const z = p.path ? CL_SIZES[p.path] : {bytes: p.bytes, count: p.count};
+    const tb = TB(z && z.bytes), bin = (s.clientBins || {})[p.name] || (p.where === "archive" ? "dropbox" : "lucidlink");
+    const rate = bin === "lucidlink" ? m.llPerTBmo : m.dbxPerTBmo, cost = tb * rate, zr = cost * mk.pct / 100;
+    const diff = tb * (m.llPerTBmo - m.dbxPerTBmo);
+    return {...p, size: z, tb, bin, cost, zr, price: cost + (mk.on ? zr : 0), saved: bin === "dropbox" ? diff : 0, premium: bin === "lucidlink" ? diff : 0};
+  }).sort((a, b) => b.tb - a.tb);
+}
+function renderClients() {
+  const s = st.settings; if (!s.clients || !$("#clients")) return;
+  const mk = s.clientMarkup || {pct: 30, on: true};
+  const d$ = n => "$" + (n || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  const fl = (k, v) => { const prev = st.clPrev.get(k); st.clPrev.set(k, v); return prev !== undefined && prev !== v ? " flash" : ""; };
+  $("#clients").innerHTML = s.clients.map(c => {
+    const rows = clRows(c), sum = k => rows.reduce((a, r) => a + r[k], 0);
+    const tbLL = rows.filter(r => r.bin === "lucidlink").reduce((a, r) => a + r.tb, 0), tbDB = rows.filter(r => r.bin === "dropbox").reduce((a, r) => a + r.tb, 0);
+    const cost = sum("cost"), zr = sum("zr"), price = sum("price");
+    const measuring = rows.some(r => r.path && !r.size);
+    return `<div class="cl"><div class="cl-h"><h3>${esc(c.name)}</h3><span class="where">${rows.length} projects</span>
+      <span class="grow" style="flex:1"></span>
+      <label class="mk"><input type="checkbox" data-clmk ${mk.on ? "checked" : ""}> Bill ZR ${mk.pct}% markup</label>
+      <button class="btn" data-clinv="${esc(c.id)}">Export invoice</button></div>
+      <div class="cl-k">
+        <div class="k hero"><div class="l">Bill monthly</div><div class="v${fl(c.id + "|price", price.toFixed(2))}">${d$(price)}</div><div class="s">${mk.on ? `includes ZR ${mk.pct}%` : "at cost"}</div></div>
+        <div class="k"><div class="l">Storage cost</div><div class="v${fl(c.id + "|cost", cost.toFixed(2))}">${d$(cost)}</div><div class="s">with ZR ${mk.pct}%: ${d$(cost + zr)}</div></div>
+        <div class="k"><div class="l">ZR ${mk.pct}%</div><div class="v">${d$(zr)}</div><div class="s">${mk.on ? "on the invoice" : "not billed"}</div></div>
+        <div class="k"><div class="l">Saved / mo</div><div class="v v-save${fl(c.id + "|saved", sum("saved").toFixed(2))}">${d$(sum("saved"))}</div><div class="s">${tbDB.toFixed(2)} TB in Dropbox</div></div>
+        <div class="k"><div class="l">Edit-ready premium</div><div class="v v-prem${fl(c.id + "|prem", sum("premium").toFixed(2))}">${d$(sum("premium"))}</div><div class="s">${tbLL.toFixed(2)} TB on LucidLink</div></div>
+      </div>
+      <div class="tablewrap"><table><tr><th>Project</th><th>Now</th><th>Size</th><th>Bin</th><th>Cost / mo</th><th>Bill / mo</th><th></th></tr>
+      ${rows.map(r => `<tr><td>${esc(r.name)}</td>
+        <td><span class="where ${r.where === "archive" ? "arch" : r.where === "gold" ? "gold" : ""}">${r.where === "archive" ? "archived" : esc(r.where)}</span></td>
+        <td>${r.size ? (r.tb >= 0.1 ? r.tb.toFixed(2) + " TB" : fmtB(r.size.bytes)) : '<span style="color:var(--muted)">measuring…</span>'}</td>
+        <td><span class="seg"><button class="ll ${r.bin === "lucidlink" ? "on" : ""}" data-clbin="${esc(r.name)}|lucidlink">LucidLink</button><button class="db ${r.bin === "dropbox" ? "on" : ""}" data-clbin="${esc(r.name)}|dropbox">Dropbox</button></span></td>
+        <td class="${fl(c.id + "|c|" + r.name, r.cost.toFixed(2)).trim()}">${d$(r.cost)}</td>
+        <td><b>${d$(r.price)}</b></td>
+        <td style="font-size:12.5px">${r.bin === "dropbox" ? `<span class="v-save">saves ${d$(r.saved)}</span>` : `<span class="v-prem">+${d$(r.premium)} premium</span>`}</td></tr>`).join("")}
+      </table></div>
+      ${measuring ? `<div style="color:var(--muted);font-size:12.5px;margin-top:8px">Measuring project sizes on LucidLink…</div>` : ""}
+      <div style="color:var(--muted);font-size:12px;margin-top:8px">The bin is a pricing choice: nothing moves until you archive a project. New projects in ${(c.folders || []).map(f => esc(baseName(f))).join(", ")} show up on their own; sizes refresh twice a day.</div></div>`;
+  }).join("");
+}
+function exportInvoice(id) {
+  const s = st.settings, c = s.clients.find(x => x.id === id), rows = clRows(c), mk = s.clientMarkup || {};
+  const d$ = n => "$" + (n || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  const total = rows.reduce((a, r) => a + r.price, 0), act = rows.filter(r => r.bin === "lucidlink"), arc = rows.filter(r => r.bin === "dropbox");
+  const period = new Date().toLocaleDateString(undefined, {month: "long", year: "numeric"});
+  const tr = r => `<tr><td>${esc(r.name)}</td><td>${r.bin === "lucidlink" ? "Active (ready to edit)" : "Archive"}</td><td class="n">${r.tb.toFixed(3)}</td><td class="n">${d$(r.price)}</td></tr>`;
+  const html = `<!doctype html><html><head><meta charset="utf-8"><title>${esc(c.name)} storage · ${period}</title><style>
+    body{font:14px/1.5 -apple-system,Helvetica,Arial,sans-serif;color:#19213a;margin:48px}h1{font-size:22px;margin:0}.sub{color:#666;margin:4px 0 28px}
+    .tot{display:flex;gap:28px;margin:0 0 26px}.tot div{border-left:3px solid #be502f;padding-left:12px}.tot b{display:block;font-size:20px}
+    table{width:100%;border-collapse:collapse}th{text-align:left;font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:#666;border-bottom:2px solid #19213a;padding:8px 6px}
+    td{padding:8px 6px;border-bottom:1px solid #e6e6ea}.n{text-align:right}tfoot td{font-weight:700;border-top:2px solid #19213a;border-bottom:0}
+    .brand{font-weight:800;letter-spacing:-.02em;font-size:18px;margin-bottom:24px}.brand span{color:#be502f}@media print{body{margin:24px}}</style></head><body>
+    <div class="brand">zaki<span>rose</span></div><h1>Media storage statement</h1><div class="sub">${esc(c.name)} · ${period}</div>
+    <div class="tot"><div>Active storage (ready to edit)<b>${d$(act.reduce((a, r) => a + r.price, 0))}</b></div><div>Archive storage<b>${d$(arc.reduce((a, r) => a + r.price, 0))}</b></div><div>Monthly total<b>${d$(total)}</b></div></div>
+    <table><thead><tr><th>Project</th><th>Storage tier</th><th class="n">Size (TB)</th><th class="n">Monthly</th></tr></thead><tbody>${rows.map(tr).join("")}</tbody>
+    <tfoot><tr><td>Total</td><td></td><td class="n">${rows.reduce((a, r) => a + r.tb, 0).toFixed(3)}</td><td class="n">${d$(total)}</td></tr></tfoot></table></body></html>`;
+  const w = window.open("", "_blank"); if (!w) { toast("Allow pop-ups to export the invoice."); return; }
+  w.document.write(html); w.document.close(); setTimeout(() => { try { w.print(); } catch {} }, 400);
+}
+document.addEventListener("click", async e => {
+  const b = e.target.closest("[data-clbin]");
+  if (b) { const [n, bin] = b.dataset.clbin.split("|"); st.settings.clientBins = st.settings.clientBins || {}; st.settings.clientBins[n] = bin; render(); await saveSettings(); return; }
+  const v = e.target.closest("[data-clinv]"); if (v) { exportInvoice(v.dataset.clinv); return; }
+  if (e.target.closest("#clRefresh")) { toast("Re-measuring client projects…"); clientsScan(true); }
+});
+document.addEventListener("change", async e => {
+  if (e.target.matches("[data-clmk]")) { st.settings.clientMarkup = {...(st.settings.clientMarkup || {pct: 30}), on: e.target.checked}; render(); await saveSettings(); }
+});
 async function startEarly(name) {
   const w = bwNow(); if (!w.start) { w.start = Date.now(); await saveBw(); }
   await rc("operations/mkdir", {fs: backupFs(), remote: ""}).catch(() => {});
@@ -1226,6 +1364,7 @@ function render() {
   $("#kS").textContent = money(Math.max(0, save));
   $("#kSs").textContent = `$${m.llPerTBmo}/TB/mo LucidLink vs $${m.dbxPerTBmo}/TB/mo Dropbox`;
   renderCost(s.money, st.llDu && st.llDu.Total > 0 ? TB(st.llDu.Total - st.llDu.Free) : null);
+  renderClients();
   if (st.llDu && st.llDu.Total > 0) {
     const used = st.llDu.Total - st.llDu.Free, tgt = m.llPlanTB * 1e12, scale = Math.max(st.llDu.Total, tgt * 1.15);
     $("#kLL").textContent = fmtB(used);
@@ -1385,7 +1524,9 @@ function cardHtml(it) {
     const g = st.stats.get(`zra|${state === "transferring" ? "copy" : "verify"}|${key}`) || {};
     let done, total, unit;
     if (state === "transferring") { done = g.bytes || 0; total = Math.max(g.totalBytes || 0, size?.bytes || 0); unit = "bytes"; }
-    else { done = g.checks || 0; total = Math.max(g.totalChecks || 0, size?.count || 0); unit = "files"; }
+    else { // the engine counts about two checks per file, so measure against the project's real file count
+      const n = size?.count || 0; total = n || g.totalChecks || 0;
+      done = n ? Math.min(n, Math.round((g.checks || 0) / 2)) : (g.checks || 0); unit = "files"; }
     const pct = total ? Math.min(100, done / total * 100) : 0;
     const files = (g.transferring || []).map(t => t.name).concat(g.checking || []).slice(0, 3);
     body = `<div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div>
@@ -1583,6 +1724,7 @@ async function tick() {
     try { st.limit = (await rc("core/bwlimit")).bytesPerSecond; } catch {}
     if (Date.now() - st.lastScan > 20000) await scan();
     if (Date.now() - st.lastAbout > 300000) await refreshAbout();
+    if (Date.now() - (st.clScan || 0) > 600000) { st.clScan = Date.now(); clientsScan(); }
     if (tickN++ % 20 === 0) { const want = currentLimit(st.settings.speed); await rc("core/bwlimit", {rate: want}).catch(() => {}); }
     await advance();
     await watchdog().catch(() => {});
@@ -1594,7 +1736,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.26";
+const PAGE_VERSION = "1.27";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

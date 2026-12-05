@@ -1053,12 +1053,20 @@ document.addEventListener("change", async e => {
   if (e.target.id === "clView") { st.clView = e.target.value; try { localStorage.setItem("zra.clview", st.clView); } catch {} e.target.blur(); render(); }
   if (e.target.matches("[data-clpick]")) { st.settings.projectClient = st.settings.projectClient || {}; st.settings.projectClient[e.target.dataset.clpick] = e.target.value; e.target.blur(); render(); await saveSettings(); }
 });
+// Dropbox first: while a LucidLink → Dropbox copy runs, Google gets a few slots so it can't starve the upload.
+function googleSlots() {
+  const dbxBusy = st.jobs.some(j => (j.kind === "copy" || j.kind === "icopy") && !j.status.finished && !j.lost);
+  return dbxBusy ? 3 : Math.min(16, Number(st.settings.transfers));
+}
+// Never send the same project to Google twice at once (that's what left duplicate files in Google Drive).
+const googleBusy = name => st.jobs.some(j => (j.kind === "backup" || j.kind === "bkearly") && j.name === name && !j.status.finished && !j.lost);
 async function startEarly(name) {
+  if (googleBusy(name)) return;
   const w = bwNow(); if (!w.start) { w.start = Date.now(); await saveBw(); }
   await rc("operations/mkdir", {fs: backupFs(), remote: ""}).catch(() => {});
   st.bkEarly[name] = {...(st.bkEarly[name] || {}), last: Date.now()}; saveEarly();
   await startJob("bkearly", "dropbox", name, "sync/copy", {srcFs: join(laneFs("dropbox"), name), dstFs: join(backupFs(), name), _filter: FILTER,
-    _config: {MaxTransfer: Math.max(1, Math.floor(bwRemaining())) + "B", CutoffMode: "soft", Transfers: Math.min(16, Number(st.settings.transfers)), Checkers: 16}});
+    _config: {MaxTransfer: Math.max(1, Math.floor(bwRemaining())) + "B", CutoffMode: "soft", Transfers: googleSlots(), Checkers: 16}});
   log(`Early backup: sending ${name}'s finished files to Google Drive`);
 }
 async function finishEarly(j) {
@@ -1072,11 +1080,12 @@ async function finishEarly(j) {
   else if (sent) log(`${j.name}: ${fmtB(sent)} sent to Google Drive early`);
 }
 async function startBackup(r) {
+  if (googleBusy(r.project)) return;
   const w = bwNow(); if (!w.start) { w.start = Date.now(); await saveBw(); }
   const src = join(laneFs("dropbox"), r.project), dst = join(backupFs(), r.project);
   await rc("operations/mkdir", {fs: backupFs(), remote: ""}).catch(() => {});
   await startJob("backup", "dropbox", r.project, "sync/copy", {srcFs: src, dstFs: dst, _filter: FILTER,
-    _config: {MaxTransfer: Math.max(1, Math.floor(bwRemaining())) + "B", CutoffMode: "soft", Transfers: Math.min(16, Number(st.settings.transfers)), Checkers: 16}});
+    _config: {MaxTransfer: Math.max(1, Math.floor(bwRemaining())) + "B", CutoffMode: "soft", Transfers: googleSlots(), Checkers: 16}});
   r.backup = {...(r.backup || {}), status: "copying", dest: dst, startedAt: r.backup?.startedAt || new Date().toISOString(), error: null};
   await writeReport("dropbox", r);
   log(`Backing up ${r.project} → Google Drive`, "g");
@@ -1760,7 +1769,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.30";
+const PAGE_VERSION = "1.31";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

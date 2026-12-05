@@ -655,9 +655,55 @@ async function cleanLeftover(lane, name) {
   try {
     const z = await rc("operations/size", {fs: projFs(lane, name), _filter: FILTER});
     if (z.count === 0) { await rc("operations/purge", {fs: projParent(lane, name), remote: name}); st.drops[lane] = st.drops[lane].filter(n => n !== name); log(`${name}: cleared leftover system files`); }
-    else st.errors.set(key, `This project was already archived and removed, but ${z.count} new file(s) appeared in its LucidLink folder. They have not been copied. Move them into a new project folder.`);
-  } catch {} finally { st.busy.delete("left|" + key); render(); }
+    else await archiveLeftover(lane, name, z);
+  } catch (e) { st.errors.set(key, `New files appeared in this archived project's LucidLink folder and couldn't be archived yet: ${e.message}`); }
+  finally { st.busy.delete("left|" + key); render(); }
 }
+/* New files landed in a project that was already archived and removed from LucidLink. Send them to wherever
+   the project lives now (Dropbox, or Google Drive once Dropbox was cleared), fingerprint them there, and offer
+   to remove them from LucidLink. Files already archived with the same size are just reported as extra copies;
+   a same-named file that differs is never overwritten. */
+async function archiveLeftover(lane, name, z) {
+  const key = lane + "|" + name, r = st.reports[lane].get(name); if (!r) return;
+  const toGoogle = !!r.dropboxClearedAt, dst = join(toGoogle ? backupFs() : laneFs(lane), name), where = toGoogle ? "Google Drive" : "Dropbox";
+  const lf = r.leftover || {};
+  if (lf.status === "verified" && lf.count === z.count && lf.bytes === z.bytes) { st.errors.set(key, `${z.count} new file(s) were added to ${where} and fingerprint-matched. Remove them from LucidLink when you're ready.`); return; }
+  if (lf.status === "conflict" && lf.count === z.count && lf.bytes === z.bytes) return; // unchanged since we flagged it
+  log(`${name}: ${z.count} new file(s) found in LucidLink after archiving; sending them to ${where}`);
+  await rc("sync/copy", {srcFs: projFs(lane, name), dstFs: dst, _filter: FILTER, _config: {IgnoreExisting: true}});
+  const c = await rc("operations/check", {srcFs: projFs(lane, name), dstFs: dst, oneWay: true, combined: true, _filter: FILTER});
+  const lines = c.combined || [], differ = lines.filter(l => l.startsWith("* ")).map(l => l.slice(2)), missing = lines.filter(l => l.startsWith("+ ")).map(l => l.slice(2));
+  if (c.success === false && !differ.length && !missing.length) throw new Error(c.error || "fingerprint check didn't finish");
+  if (differ.length || missing.length) {
+    r.leftover = {status: "conflict", at: new Date().toISOString(), count: missing.length ? -1 : z.count, bytes: z.bytes, differ: differ.slice(0, 20), missing: missing.slice(0, 20)};
+    await writeReport(lane, r);
+    st.errors.set(key, differ.length ? `${differ.length} new file(s) have the same name as archived files but different content, so nothing was overwritten: ${differ.slice(0, 3).join(", ")}. Rename them or move them into a new project folder.` : `${missing.length} new file(s) didn't reach ${where}. The app will try again.`);
+    return;
+  }
+  // record the new files with the project so later checks expect them
+  const files = await listFiles(projFs(lane, name)).catch(() => ({}));
+  const added = Object.keys(files).filter(f => !(r.files || {})[f]);
+  r.files = {...(r.files || {}), ...files};
+  if (added.length) {
+    const ab = added.reduce((a, f) => a + (files[f][0] || 0), 0);
+    for (const k of ["source", "destination"]) if (r.size && r.size[k]) { r.size[k].count += added.length; r.size[k].bytes += ab; }
+    if (!toGoogle && r.backup && r.backup.status === "done") { r.backup = {...r.backup, status: "queued"}; r.gverify = {status: "queued"}; } // Google still needs the new files
+    if (toGoogle && r.gverify) r.gverify = {...r.gverify, note: `${added.length} file(s) added directly to Google Drive on ${new Date().toLocaleDateString()}`};
+  }
+  r.leftover = {status: "verified", at: new Date().toISOString(), count: z.count, bytes: z.bytes, added: added.length, to: where};
+  await writeReport(lane, r);
+  log(`${name}: ${added.length || z.count} new file(s) added to ${where} and fingerprint-matched`, "g");
+  st.errors.set(key, `${z.count} new file(s) were added to ${where} and fingerprint-matched. Remove them from LucidLink when you're ready.`);
+}
+async function removeLeftover(lane, name) {
+  const r = st.reports[lane].get(name), z = await rc("operations/size", {fs: projFs(lane, name), _filter: FILTER});
+  if (!r || !r.leftover || r.leftover.status !== "verified" || r.leftover.count !== z.count || r.leftover.bytes !== z.bytes) { toast("The folder changed since its files were checked; checking again."); delete (r || {}).leftover; render(); return; }
+  if (!confirm(`Remove ${name}'s folder from LucidLink?\n\nIts ${z.count} new file(s) are in ${r.leftover.to} and fingerprint-matched.`)) return;
+  await rc("operations/purge", {fs: projParent(lane, name), remote: name});
+  st.drops[lane] = st.drops[lane].filter(n => n !== name); st.errors.delete(lane + "|" + name);
+  log(`${name}: removed the leftover folder from LucidLink`, "g"); render();
+}
+document.addEventListener("click", e => { const b = e.target.closest("[data-leftrm]"); if (b) { const [l, n] = b.dataset.leftrm.split("|"); removeLeftover(l, n); } });
 async function startCopy(lane, name) {
   const key = lane + "|" + name; st.errors.delete(key);
   await rc("operations/mkdir", {fs: laneFs(lane), remote: ""}).catch(() => {});
@@ -1620,7 +1666,7 @@ function cardHtml(it) {
     <div class="ctop"><span class="pname">${esc(name)}${srcTag(lane, name)}</span><span class="dest">→ ${esc(LANES[lane])}</span>
       <span class="badge b-${state}">${LABEL[state] || state}</span><div class="cact">${btns.join("")}</div></div>
     ${state === "paused" || state === "attention" ? "" : `<div class="steps">${steps}</div>`}
-    ${body}${rep?.incError ? `<div class="err">${esc(rep.incError)} The rest of the project is still verified.</div>` : ""}${err || copyErr ? `<div class="err">${esc(friendlyErr(err || copyErr))}</div>` : ""}</div>`;
+    ${body}${rep?.incError ? `<div class="err">${esc(rep.incError)} The rest of the project is still verified.</div>` : ""}${err || copyErr ? `<div class="err">${esc(friendlyErr(err || copyErr))}</div>` : ""}${rep?.confirmedAt && rep?.leftover?.status === "verified" ? `<div style="margin-top:10px"><button class="btn" data-leftrm="${esc(lane)}|${esc(name)}">Remove from LucidLink</button></div>` : ""}</div>`;
 }
 function renderSetup() {
   const s = st.settings, need = [];
@@ -1793,7 +1839,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.32";
+const PAGE_VERSION = "1.33";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

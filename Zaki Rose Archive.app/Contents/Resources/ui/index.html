@@ -584,7 +584,7 @@ async function refreshAbout() {
   // The plan limit covers every mounted LucidLink filespace, so add them all up (blue, gold, ...).
   if (st.settings.lucidRoot) {
     const parts = [];
-    for (const r of shareRoots()) { try { const i = (await rc("core/du", {dir: r.path})).info; if (i && i.Total > 0) parts.push({share: r.share, used: i.Total - i.Free, total: i.Total}); } catch {} }
+    for (const r of shareRoots()) { try { const i = (await rc("core/du", {dir: r.path})).info; if (i && i.Total > 0 && !parts.some(x => x.total === i.Total && x.used === i.Total - i.Free)) parts.push({share: r.share, used: i.Total - i.Free, total: i.Total}); } catch {} } // skip a folder on a drive already counted
     st.llDu = parts.length ? {Total: Math.max(...parts.map(x => x.total)), Free: Math.max(...parts.map(x => x.total)) - parts.reduce((a, x) => a + x.used, 0), parts} : null;
   }
   if (laneReady("dropbox")) { try { st.dbxAbout = await rc("operations/about", {fs: st.settings.lanes.dropbox.remote + ":"}); } catch { st.dbxAbout = null; } }

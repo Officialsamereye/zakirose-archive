@@ -581,7 +581,12 @@ async function scan() {
 }
 async function refreshAbout() {
   st.lastAbout = Date.now();
-  if (st.settings.lucidRoot) { try { st.llDu = (await rc("core/du", {dir: st.settings.lucidRoot})).info; } catch { st.llDu = null; } }
+  // The plan limit covers every mounted LucidLink filespace, so add them all up (blue, gold, ...).
+  if (st.settings.lucidRoot) {
+    const parts = [];
+    for (const r of shareRoots()) { try { const i = (await rc("core/du", {dir: r.path})).info; if (i && i.Total > 0) parts.push({share: r.share, used: i.Total - i.Free, total: i.Total}); } catch {} }
+    st.llDu = parts.length ? {Total: Math.max(...parts.map(x => x.total)), Free: Math.max(...parts.map(x => x.total)) - parts.reduce((a, x) => a + x.used, 0), parts} : null;
+  }
   if (laneReady("dropbox")) { try { st.dbxAbout = await rc("operations/about", {fs: st.settings.lanes.dropbox.remote + ":"}); } catch { st.dbxAbout = null; } }
 }
 
@@ -1471,9 +1476,10 @@ function render() {
   renderCost(s.money, st.llDu && st.llDu.Total > 0 ? TB(st.llDu.Total - st.llDu.Free) : null);
   renderClients();
   if (st.llDu && st.llDu.Total > 0) {
-    const used = st.llDu.Total - st.llDu.Free, tgt = m.llPlanTB * 1e12, scale = Math.max(st.llDu.Total, tgt * 1.15);
+    const used = st.llDu.Total - st.llDu.Free, tgt = m.llPlanTB * 1e12, scale = Math.max(used, tgt) * 1.15;
+    const split = (st.llDu.parts || []).length > 1 ? `<div style="font-size:12px;color:var(--muted);margin-top:2px">${st.llDu.parts.map(x => `${esc(x.share)} ${fmtB(x.used)}`).join(" · ")}</div>` : "";
     $("#kLL").textContent = fmtB(used);
-    $("#kLLs").innerHTML = used > tgt ? `<span class="warn">${fmtB(used - tgt)} over the ${m.llPlanTB} TB target</span>` : `<span class="ok">Under the ${m.llPlanTB} TB target</span>`;
+    $("#kLLs").innerHTML = (used > tgt ? `<span class="warn">${fmtB(used - tgt)} over the ${m.llPlanTB} TB target</span>` : `<span class="ok">Under the ${m.llPlanTB} TB target · ${fmtB(tgt - used)} to spare</span>`) + split;
     $("#kLLm").style.width = Math.min(100, used / scale * 100) + "%";
     $("#kLLt").style.display = "block"; $("#kLLt").style.left = (tgt / scale * 100) + "%";
   } else { $("#kLL").textContent = "—"; $("#kLLs").textContent = s.lucidRoot ? "Drive doesn't report its size" : "Choose a drop folder in Settings"; }
@@ -1842,7 +1848,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.34";
+const PAGE_VERSION = "1.35";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

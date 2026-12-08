@@ -886,6 +886,10 @@ async function markGoogleDone(r) {
 }
 async function advanceBackups() {
   if (!bkReady()) return;
+  if (st.settings.backup.cloud) for (const j of st.jobs) if ((isBk(j) || isGv(j)) && !j.status.finished && !j.cloudStop) {
+    j.cloudStop = true; rc("job/stop", {jobid: j.id}).catch(() => {});
+    log(`${j.name}: stopped this computer's Google Drive ${isGv(j) ? "check" : "upload"}; the cloud server handles it`);
+  }
   if (!st.settings.backup.cloud && bwSpent() && !st.jobs.some(j => isBk(j) && !j.status.finished)) { await probeGoogle(); if (bwSpent()) return; }
   const reps = [...st.reports.dropbox.values()].filter(r => r.status === "passed");
   let running = st.jobs.some(j => isBk(j) && !j.status.finished);
@@ -923,6 +927,17 @@ async function advanceBackups() {
 // fingerprinted against LucidLink, so a short Dropbox listing can never pass.
 const isGv = j => j.kind === "gvsrc" || j.kind === "gvdst";
 function gvAdvance(reps) {
+  if (st.settings.backup.cloud) { // the cloud server fingerprints Google; read its results
+    st.gvCloudAt = st.gvCloudAt || {};
+    for (const r of reps) {
+      if (r.dropboxClearedAt || (r.gverify || {}).status === "passed") continue;
+      const key = "gvc|" + r.project;
+      if (st.busy.has(key) || Date.now() - (st.gvCloudAt[r.project] || 0) < 5 * 60e3) continue;
+      st.gvCloudAt[r.project] = Date.now();
+      run(key, () => gvCloud(r));
+    }
+    return;
+  }
   let running = st.jobs.some(j => isGv(j) && !j.status.finished && !j.lost);
   for (const r of reps) {
     if ((r.backup || {}).status !== "done" || r.dropboxClearedAt) continue;
@@ -934,6 +949,26 @@ function gvAdvance(reps) {
     if (running) continue;
     running = true; run(key, () => gvStart(r));
   }
+}
+const cloudChecksFs = () => join(reportsFs("dropbox"), "Cloud checks");
+async function gvCloud(r) {
+  let res;
+  try { const x = await afetch(serveUrl(cloudChecksFs(), r.project + ".json"), {cache: "no-store"}); if (!x.ok) return; res = await x.json(); } catch { return; }
+  const g = r.gverify || {};
+  if (!res || !res.checkedAt || res.checkedAt === g.cloudAt || (g.after && res.checkedAt <= g.after)) return;
+  const expect = (r.size && r.size.destination && r.size.destination.count) || 0, c = res.counts || {};
+  const short = (res.files || 0) < expect;
+  const ok = !!res.ok && res.files > 0 && !short && !c.missing && !c.differ && !c.errors;
+  r.gverify = {status: ok ? "passed" : "failed", by: "cloud server", cloudAt: res.checkedAt, checkedAt: res.checkedAt, files: res.files || 0, expected: expect,
+    missing: res.missing || [], differ: res.differ || [], unhashed: res.errors || [], counts: {missing: c.missing || 0, differ: c.differ || 0, unhashed: c.errors || 0},
+    error: ok ? null : short ? `Dropbox listed ${(res.files || 0).toLocaleString()} files but ${expect.toLocaleString()} were verified from LucidLink.`
+      : c.differ ? `${c.differ.toLocaleString()} file(s) differ in Google Drive.`
+      : c.missing ? `${c.missing.toLocaleString()} file(s) not in Google Drive yet; the cloud server sends them and checks again.`
+      : c.errors ? `${c.errors.toLocaleString()} file(s) couldn't be read; the cloud server checks again.` : "The cloud server's check didn't pass."};
+  if (ok && (r.backup || {}).status !== "done") r.backup = {...(r.backup || {}), status: "done", by: "cloud server", finishedAt: res.checkedAt, error: null};
+  await writeReport("dropbox", r);
+  ok ? notify("Google verified", `${r.project}: all ${res.files.toLocaleString()} files match Dropbox (checked by the cloud server).`) : null;
+  log(`${r.project}: cloud server's Google Drive fingerprint check ${ok ? "passed (" + res.files.toLocaleString() + " files)" : "didn't pass: " + r.gverify.error}`, ok ? "g" : "e");
 }
 async function gvStart(r) {
   const src = join(laneFs("dropbox"), r.project), dst = join(backupFs(), r.project);
@@ -975,7 +1010,7 @@ async function gvFinish(r, a, b) {
 }
 async function gvRetry(name) {
   const r = st.reports.dropbox.get(name); if (!r) return;
-  r.gverify = {status: "queued"}; await writeReport("dropbox", r); render();
+  r.gverify = {status: "queued", after: new Date().toISOString()}; await writeReport("dropbox", r); render();
 }
 async function clearDropbox(name) {
   const r = st.reports.dropbox.get(name), key = "clear|" + name;
@@ -987,7 +1022,7 @@ async function clearDropbox(name) {
   try {
     const z = await rc("operations/size", {fs: join(laneFs("dropbox"), name), _filter: FILTER});
     if (z.count !== r.gverify.files) {
-      r.gverify = {status: "queued"}; await writeReport("dropbox", r);
+      r.gverify = {status: "queued", after: new Date().toISOString()}; await writeReport("dropbox", r);
       toast(`${name} changed in Dropbox since the Google check, so it's being checked again.`); return;
     }
     await rc("operations/purge", {fs: laneFs("dropbox"), remote: name});
@@ -1537,6 +1572,7 @@ document.addEventListener("click", e => { const b = e.target.closest("[data-bkre
 function gvCell(r) {
   const g = r.gverify || {};
   if (r.dropboxClearedAt) return `<span class="ok">✓ ${(g.files || 0).toLocaleString()} files match</span><div style="font-size:12px;color:var(--muted)">Cleared from Dropbox ${when(r.dropboxClearedAt)}</div>`;
+  if (st.settings.backup.cloud && g.status !== "passed" && g.status !== "failed") return `<span style="color:var(--muted);font-size:12px">Cloud server checks after sending</span>`;
   if ((r.backup || {}).status !== "done") return `<span style="color:var(--muted);font-size:12px">After the backup</span>`;
   if (g.status === "passed") return `<span class="ok">✓ All ${g.files.toLocaleString()} files match</span>`;
   if (g.status === "failed") return `<span style="color:var(--bad);font-size:12px">${esc(g.error || "Didn't match")}</span>`;
@@ -1848,7 +1884,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.35";
+const PAGE_VERSION = "1.36";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

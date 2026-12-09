@@ -275,6 +275,7 @@ td{padding:10px;border-bottom:1px solid var(--line)}
 
   <h4>Google Drive drop folder (optional)</h4>
   <div class="chk"><input type="checkbox" id="s_gdEnabled"><label for="s_gdEnabled">Also send some projects straight to Google Drive from their own drop folder</label></div>
+  <div class="chk"><input type="checkbox" id="s_gdCloud"><label for="s_gdCloud">The cloud server sends and fingerprint-checks these (no Dropbox, no home internet)</label></div>
   <div class="f"><label>Drop folder on LucidLink</label>
     <div class="pickrow"><input id="s_dropGdrive" placeholder="/Volumes/blue/GoogleDriveArchive"><button type="button" class="btn" data-pick="drop|gdrive">Find folder…</button></div></div>
   <div class="f"><label>Archive into this Google Drive folder</label>
@@ -372,7 +373,7 @@ const DEFAULTS = {
   money: {v: 2, llPerTBmo: 46.04, llPlanTB: 45, dbxPerTBmo: 10, overPerTBmo: 80, discount: 1500},
   held: [], bwlimit: "",
   // More LucidLink drop folders that feed the same Dropbox archive (e.g. the Gold share).
-  extraDrops: {dropbox: ["/Volumes/zakirose/gold/DropboxArchive"]},
+  extraDrops: {dropbox: ["/Volumes/zakirose/gold/DropboxArchive"], gdrive: ["/Volumes/zakirose/gold/GoogleDriveBackup"]},
   // Client storage chargeback: projects are found in these folders, or by name anywhere on the shares.
   clients: [
     {id: "imt", name: "IMT / State Farm", folders: ["IMT"], match: "IMT|State.?Farm|Gamerhood|\\bGH\\d|GTAxSF|runDisney|Vizient"},
@@ -387,7 +388,7 @@ const DEFAULTS = {
 };
 
 const st = {
-  env: {}, settings: null, online: false, remotes: [],
+  env: {}, settings: null, online: false, remotes: [], cloudStat: {},
   drops: {dropbox: [], gdrive: []},           // folder names in each drop folder
   dropSrc: new Map(),                          // lane|name -> drop folder it came from (if not the main one)
   reports: {dropbox: new Map(), gdrive: new Map()}, // name -> report
@@ -483,6 +484,7 @@ function projFs(lane, name) { return join(projParent(lane, name), name); }
 function shareOf(path) { const parts = (path || "").replace(/\/+$/, "").split("/"); return parts[parts.length - 2] || ""; }
 function srcTag(lane, name) { const p = st.dropSrc.get(lane + "|" + name); return p ? ` <span class="badge b-queued" title="${esc(p)}">${esc(shareOf(p))}</span>` : ""; }
 function reportsFs(lane) { return join(laneFs(lane), st.settings.reportsFolder); }
+const cloudLane = lane => lane === "gdrive" && !!st.settings.lanes.gdrive.cloud; // the cloud server copies + fingerprints this lane
 function laneReady(lane) { const l = st.settings.lanes[lane]; return l.enabled && !!dropFs(lane) && st.remotes.includes(l.remote); }
 
 function bwTimetable(sp) {
@@ -595,6 +597,10 @@ function projectState(lane, name) {
   const key = lane + "|" + name, rep = st.reports[lane].get(name);
   const copy = latestJob("copy", lane, name), ver = latestJob("verify", lane, name);
   if (rep && rep.confirmedAt) return "archived";
+  if (cloudLane(lane) && !(rep && rep.status === "passed")) {
+    if (rep && rep.status === "failed") return "attention";
+    const c = st.cloudStat[name]; return c && c.phase === "checking" ? "cloudcheck" : "cloud";
+  }
   if (copy && !copy.status.finished) return "transferring";
   if (ver && !ver.status.finished) return "verifying";
   if (st.phase.get(key)) return st.phase.get(key);
@@ -628,6 +634,7 @@ async function advance() {
     const rep = st.reports[p.lane].get(p.name);
     if (!st.reportsOk[p.lane]) continue; // never start work without knowing the report history
     if (rep && rep.confirmedAt) { cleanLeftover(p.lane, p.name); continue; }
+    if (cloudLane(p.lane)) { if (!rep || rep.status !== "passed") pollCloud(p.name); continue; } // the cloud server does the work
     if (rep && rep.status === "passed" && !isFull(rep)) {
       const good = st.jobs.filter(j => j.kind === "verify" && j.lane === p.lane && j.name === p.name && j.status.finished && j.status.output && j.status.output.success === true
         && new Date(j.status.startTime || 0) > new Date(rep.verifiedAt || 0)).sort((a, b) => jt(b) - jt(a))[0];
@@ -648,6 +655,16 @@ async function advance() {
     if (ver && ver.status.finished && copy && newer(ver, copy)) { run(key, () => finishVerify(p.lane, p.name, ver)); continue; }
     if (p.state === "queued" && s.autoStart && active < s.parallel) { active++; run(key, () => startCopy(p.lane, p.name)); }
   }
+}
+// What the cloud server is doing with a project: _Archive Reports/Cloud status/<project>.json in Google Drive.
+async function pollCloud(name) {
+  const k = "cs|" + name; if (st.busy.has(k) || Date.now() - ((st.cloudStat[name] || {}).polled || 0) < 60e3) return;
+  st.busy.add(k);
+  try {
+    const r = await afetch(serveUrl(join(reportsFs("gdrive"), "Cloud status"), name + ".json"), {cache: "no-store"});
+    st.cloudStat[name] = r.ok ? {...(await r.json()), polled: Date.now()} : {phase: "queued", polled: Date.now()};
+  } catch { st.cloudStat[name] = {...(st.cloudStat[name] || {}), polled: Date.now()}; }
+  finally { st.busy.delete(k); }
 }
 function run(key, fn) {
   st.busy.add(key);
@@ -774,7 +791,7 @@ async function finishIncremental(lane, name, kind, job) {
 async function watchVerified() {
   for (const lane of Object.keys(LANES)) for (const name of st.drops[lane]) {
     const rep = st.reports[lane].get(name), key = lane + "|" + name;
-    if (!rep || rep.confirmedAt || rep.status !== "passed" || !isFull(rep) || st.busy.has(key)) continue;
+    if (!rep || rep.confirmedAt || rep.status !== "passed" || !isFull(rep) || st.busy.has(key) || cloudLane(lane)) continue;
     if (["icopy", "icheck"].some(k => { const j = latestJob(k, lane, name); return j && !j.status.finished; })) continue;
     const ic = latestJob("icheck", lane, name), icp = latestJob("icopy", lane, name);
     const done = j => j && j.status.finished && !st.incDone.has(j.id + "@" + j.exec);
@@ -1433,7 +1450,8 @@ async function confirmRemove(lane, name) {
   const key = lane + "|" + name, r = st.reports[lane].get(name), src = projFs(lane, name);
   if (!isFull(r)) throw new Error(`${name} hasn't passed a full fingerprint check yet, so it can't be removed.`);
   if (!r.files) throw new Error(`${name} is still recording its fingerprint list. Try again in a minute.`);
-  const pend = pendingFiles(r, await listFiles(src));
+  const pend = cloudLane(lane) ? Object.entries(await listFiles(src)).filter(([p, [size]]) => !(r.files[p] && r.files[p][0] === size)).map(([p]) => p) : pendingFiles(r, await listFiles(src));
+  if (pend.length && cloudLane(lane)) throw new Error(`${pend.length} file(s) in ${name} are new or changed since the cloud server checked it. It copies and checks them on its next pass.`);
   if (pend.length) {
     await startIncremental(lane, name, pend);
     throw new Error(`${pend.length} file(s) in ${name} are new or changed since verification. Only those are being copied and checked; the rest stay verified.`);
@@ -1456,7 +1474,7 @@ window.closeModal = closeModal;
 
 /* ---------- rendering ---------- */
 const STEPS = [["queued", "Queued"], ["transferring", "Transferring"], ["verifying", "Verifying"], ["media", "Media check"], ["ready", "Ready to confirm"]];
-const LABEL = {updating: "Updating changed files", queued: "Queued", transferring: "Transferring", verifying: "Verifying", media: "Media check", ready: "Ready to confirm", attention: "Needs attention", paused: "Paused", removing: "Removing…"};
+const LABEL = {cloud: "Cloud server sending", cloudcheck: "Cloud server checking", updating: "Updating changed files", queued: "Queued", transferring: "Transferring", verifying: "Verifying", media: "Media check", ready: "Ready to confirm", attention: "Needs attention", paused: "Paused", removing: "Removing…"};
 function render() {
   if (!st.settings) return;
   const s = st.settings;
@@ -1482,7 +1500,7 @@ function render() {
     if (state === "ready") continue; // lives in the Verified section
     items.push({lane, name, state: state === "archived" ? "attention" : state});
   }
-  const order = {updating: 2, attention: 0, ready: 1, transferring: 2, verifying: 2, media: 2, removing: 2, paused: 3, queued: 4};
+  const order = {cloud: 2, cloudcheck: 2, updating: 2, attention: 0, ready: 1, transferring: 2, verifying: 2, media: 2, removing: 2, paused: 3, queued: 4};
   items.sort((a, b) => order[a.state] - order[b.state] || a.name.localeCompare(b.name));
   for (const it of items) {
     const key = it.lane + "|" + it.name, prev = st.prevState.get(key);
@@ -1665,7 +1683,7 @@ function renderNow(items) {
 function cardHtml(it) {
   const {lane, name, state} = it, key = lane + "|" + name, rep = st.reports[lane].get(name);
   const size = st.sizes.get(key), err = st.errors.get(key);
-  const idx = STEPS.findIndex(x => x[0] === state), ready = state === "ready";
+  const idx = STEPS.findIndex(x => x[0] === ({cloud: "transferring", cloudcheck: "verifying"}[state] || state)), ready = state === "ready";
   const steps = STEPS.map((x, i) => `<div class="step ${ready || i < idx ? "done" : i === idx ? "now" : ""}">${x[1]}</div>`).join("");
   let body = "";
   if (state === "transferring" || state === "verifying") {
@@ -1683,6 +1701,13 @@ function cardHtml(it) {
       ${state === "transferring" ? `<span>Speed <b>${fmtB((g.transferring || []).reduce((a, t) => a + (t.speedAvg || 0), 0))}/s</b></span><span>Time left <b>${fmtDur(g.eta)}</b></span>` : ""}
       ${g.errors ? `<span class="warn">${g.errors} retr${g.errors > 1 ? "ies" : "y"}</span>` : ""}</div>
       ${files.length ? `<div class="files">${files.map(esc).join("  ·  ")}</div>` : ""}`;
+  } else if (state === "cloud" || state === "cloudcheck") {
+    const c = st.cloudStat[name] || {}, tot = (c.total || {}).bytes || size?.bytes || 0, sent = (c.sent || {}).bytes || 0;
+    const pct = tot ? Math.min(100, sent / tot * 100) : 0;
+    const what = state === "cloudcheck" ? `Fingerprinting every file against LucidLink${c.checked ? ` · <b>${c.checked.toLocaleString()}</b> of ${((c.total || {}).count || 0).toLocaleString()}` : ""}`
+      : c.phase === "waiting" ? "Google's daily upload limit reached; continues on the next pass"
+      : c.phase === "sending" ? "Sending from the cloud server" : "Waiting for the cloud server";
+    body = `${tot ? `<div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div>` : ""}<div class="meta">${tot ? `<span><b>${pct.toFixed(1)}%</b></span><span><b>${fmtB(sent)}</b> of ${fmtB(tot)} in Google Drive</span>` : ""}<span>${what}</span>${c.at ? `<span>Updated ${when(c.at)}</span>` : ""}</div>`;
   } else if (state === "media") {
     body = `<div class="meta">Comparing MediaInfo on both copies${st.mediaNow ? `: <b>${esc(st.mediaNow)}</b>` : "…"}</div>`;
   } else if (state === "queued" || state === "paused") {
@@ -1757,7 +1782,7 @@ async function openSettings() {
     s_llPer: s.money.llPerTBmo, s_llTarget: s.money.llPlanTB, s_dbxPer: s.money.dbxPerTBmo, s_dbxFree: s.money.overPerTBmo, s_llDisc: s.money.discount};
   for (const k in v) $("#" + k).value = v[k];
   $("#s_bkEnabled").checked = s.backup.enabled; $("#s_bkCloud").checked = !!s.backup.cloud; $("#s_bkPath").value = s.backup.path; $("#s_bkDaily").value = String(s.backup.dailyGB);
-  $("#s_gdEnabled").checked = s.lanes.gdrive.enabled; $("#s_weekends").checked = s.speed.weekends; $("#s_auto").checked = s.autoStart;
+  $("#s_gdEnabled").checked = s.lanes.gdrive.enabled; $("#s_gdCloud").checked = !!s.lanes.gdrive.cloud; $("#s_weekends").checked = s.speed.weekends; $("#s_auto").checked = s.autoStart;
   $("#drawer").classList.add("show"); $("#scrim").classList.add("show");
 }
 window.openSettings = openSettings;
@@ -1771,7 +1796,7 @@ $("#saveSettings").onclick = async () => {
   s.lucidRoot = volumeOf(s.dropPath.dropbox || s.dropPath.gdrive);
   s.lanes.dropbox.remote = g("s_dbxRemote"); s.lanes.dropbox.path = g("s_dbxPath");
   s.backup = {enabled: $("#s_bkEnabled").checked, cloud: $("#s_bkCloud").checked, path: g("s_bkPath"), dailyGB: Number(g("s_bkDaily")) || 700};
-  s.lanes.gdrive.remote = g("s_gdRemote"); s.lanes.gdrive.path = g("s_gdPath"); s.lanes.gdrive.enabled = $("#s_gdEnabled").checked;
+  s.lanes.gdrive.remote = g("s_gdRemote"); s.lanes.gdrive.path = g("s_gdPath"); s.lanes.gdrive.enabled = $("#s_gdEnabled").checked; s.lanes.gdrive.cloud = $("#s_gdCloud").checked;
   s.reportsFolder = g("s_reports") || "_Archive Reports";
   s.speed = {start: g("s_wStart") || "08:00", end: g("s_wEnd") || "19:00", work: g("s_wLimit"), off: g("s_oLimit"), weekends: $("#s_weekends").checked};
   s.transfers = Number(g("s_transfers")); s.parallel = Number(g("s_parallel")); s.samples = Number(g("s_samples")); s.verify = "full";
@@ -1884,7 +1909,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.36";
+const PAGE_VERSION = "1.37";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

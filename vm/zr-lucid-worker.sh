@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Zaki Rose Archive: LucidLink → Google Drive from the cloud server (no Dropbox, no home internet).
+# Each pass, for every project folder in the Google drop folders on the mounted LucidLink filespaces:
+#   1. copy it into Google Drive (stops at Google's daily upload limit and continues next pass)
+#   2. once Google holds every file, fingerprint-check every file against LucidLink (MD5, read from LucidLink)
+#   3. write the app's report to Google Drive "_Archive Reports/<project>.json"
+# The Mac app shows "Ready to confirm"; only you remove anything from LucidLink, from the app. Nothing is deleted here.
+set -u
+GD="${ZR_GD:-GoogleDrive:ZR Archive}"
+REP="$GD/_Archive Reports"; STAT="$REP/Cloud status"
+DROPS_FILE="${ZR_DROPS:-/etc/zr/drops.txt}"
+W="${ZR_WORK:-/var/lib/zr}"; LOG="$W/worker.log"; mkdir -p "$W"
+EX=(--exclude ".DS_Store" --exclude "._*" --exclude "Thumbs.db" --exclude "desktop.ini" --exclude ".lucid*" --exclude "*.partial")
+say() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
+status() { # project phase srcSizeJson dstSizeJson
+  python3 -c 'import json,sys,datetime;p,ph,s,d=sys.argv[1:5];print(json.dumps({"project":p,"phase":ph,"total":json.loads(s or "{}"),"sent":json.loads(d or "{}"),"at":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")}))' "$1" "$2" "$3" "$4" > "$W/status.json"
+  rclone copyto "$W/status.json" "$STAT/$1.json" 2>>"$LOG"
+}
+now() { date -u '+%Y-%m-%dT%H:%M:%S.000Z'; }
+
+while true; do
+  while IFS= read -r DROP <&4; do
+    [ -z "$DROP" ] || [ "${DROP:0:1}" = "#" ] && continue
+    [ -d "$DROP" ] || { say "Drop folder not found (is the filespace mounted?): $DROP"; continue; }
+    find "$DROP" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\n' | sort > "$W/projects.txt"
+    while IFS= read -r P <&3; do
+      SRC="$DROP/$P"; DST="$GD/$P"
+      S=$(rclone size "$SRC" --json "${EX[@]}" 2>>"$LOG") || { say "$P: couldn't measure on LucidLink"; continue; }
+      PREV=$(rclone cat "$REP/$P.json" 2>/dev/null || true)
+      ACT=$(python3 - "$S" "$PREV" <<'PY'
+import sys, json
+s = json.loads(sys.argv[1])
+try: prev = json.loads(sys.argv[2]) if sys.argv[2].strip() else None
+except Exception: prev = None
+if s.get("count", 0) == 0: print("skip")
+elif prev and prev.get("confirmedAt"): print("skip")
+elif prev and prev.get("status") == "passed" and {k: prev["size"]["source"].get(k) for k in ("count", "bytes")} == {"count": s["count"], "bytes": s["bytes"]}: print("skip")
+else: print("work")
+PY
+)
+      [ "$ACT" != "work" ] && continue
+      G=$(rclone size "$DST" --json "${EX[@]}" 2>/dev/null || echo '{"count":0,"bytes":0}')
+      status "$P" sending "$S" "$G"
+      say "$P: sending to Google Drive"
+      T0=$(now)
+      rclone copy "$SRC" "$DST" "${EX[@]}" --transfers 4 --checkers 8 --drive-chunk-size 64M --drive-stop-on-upload-limit \
+        --stats 10m --stats-one-line --log-file "$W/copy.log" --log-level INFO
+      T1=$(now)
+      G=$(rclone size "$DST" --json "${EX[@]}" 2>/dev/null || echo '{"count":0,"bytes":0}')
+      if ! python3 -c 'import json,sys;s,g=json.loads(sys.argv[1]),json.loads(sys.argv[2]);sys.exit(0 if g["count"]>=s["count"] and g["bytes"]>=s["bytes"] else 1)' "$S" "$G"; then
+        status "$P" waiting "$S" "$G"; say "$P: Google doesn't have every file yet (daily limit?); continues next pass"; continue
+      fi
+      status "$P" checking "$S" "$G"
+      say "$P: fingerprint-checking every file against LucidLink"
+      rm -f "$W/combined.txt" "$W/list.json"
+      rclone check "$SRC" "$DST" --one-way --combined "$W/combined.txt" "${EX[@]}" --checkers 8 2>>"$LOG"; CK=$?
+      rclone lsjson "$SRC" -R --files-only "${EX[@]}" > "$W/list.json" 2>>"$LOG"
+      python3 - "$P" "$SRC" "$DST" "$S" "$G" "$CK" "$T0" "$T1" "$W/combined.txt" "$W/list.json" > "$W/report.json" <<'PY'
+import sys, json, datetime
+p, src, dst, s, g, ck, t0, t1, comb, lst = sys.argv[1:11]
+s, g = json.loads(s), json.loads(g)
+c = {"=": [], "-": [], "*": [], "!": []}
+try:
+    for l in open(comb, encoding="utf-8", errors="replace"):
+        l = l.rstrip("\n")
+        if len(l) > 2 and l[0] in c: c[l[0]].append(l[2:])
+except FileNotFoundError: pass
+try: listing = {f["Path"]: [f["Size"], f["ModTime"]] for f in json.load(open(lst))}
+except Exception: listing = {}
+ok = ck == "0" and len(c["="]) == s["count"] and not (c["-"] or c["*"] or c["!"])
+size_ok = g["count"] >= s["count"] and g["bytes"] >= s["bytes"]
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+print(json.dumps({"app": "Zaki Rose Archive", "version": 1, "lane": "gdrive", "destinationName": "Google Drive", "project": p,
+  "source": src, "destination": dst, "by": "cloud server", "transferStarted": t0, "transferFinished": t1, "verifiedAt": now,
+  "size": {"source": s, "destination": g, "ok": size_ok},
+  "check": {"mode": "full", "ok": ok, "hashType": "md5", "differ": c["*"][:200], "missing": c["-"][:200], "errors": c["!"][:200],
+            "note": f'{len(c["="])} of {s["count"]} files fingerprint-matched by the cloud server'},
+  "media": [], "mediaOk": True, "status": "passed" if ok and size_ok else "failed", "confirmedAt": None,
+  "files": {k: v for k, v in listing.items() if k in set(c["="])}, "ledgerFrom": "cloud server check"}, indent=1))
+PY
+      rclone copyto "$W/report.json" "$REP/$P.json" 2>>"$LOG"
+      ST=$(python3 -c 'import json,sys;r=json.load(open(sys.argv[1]));print(r["status"].upper(), r["check"]["note"], "| differ", len(r["check"]["differ"]), "missing", len(r["check"]["missing"]), "errors", len(r["check"]["errors"]))' "$W/report.json")
+      status "$P" "$( [ "${ST%% *}" = PASSED ] && echo done || echo failed )" "$S" "$G"
+      say "$P: $ST"
+    done 3< "$W/projects.txt"
+  done 4< "$DROPS_FILE"
+  say "Pass complete; next pass in 30 minutes"
+  sleep "${ZR_SLEEP:-1800}"
+done

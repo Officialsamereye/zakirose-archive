@@ -2,8 +2,10 @@
 # Sets up this cloud server to read a LucidLink filespace and archive its Google drop folder
 # straight into Google Drive (no Dropbox, no home internet). Safe to run again.
 #   curl -fsSL https://raw.githubusercontent.com/Officialsamereye/zakirose-archive/main/vm/lucid-setup.sh | bash -s -- gold.zakirose
+#   a second filespace needs its own LucidLink instance number:  ... | bash -s -- blue.zakirose 1
 set -euo pipefail
-FS="${1:-gold.zakirose}"; NAME="${FS%%.*}"
+FS="${1:-gold.zakirose}"; NAME="${FS%%.*}"; INST="${2:-}"
+IOPT=""; [ -n "$INST" ] && IOPT="--instance $INST"
 MNT="/mnt/$NAME"; ROOT="/mnt/nvme/lucid-$NAME"; ENVF="/etc/zr/lucid-$NAME.env"
 RAW="https://raw.githubusercontent.com/Officialsamereye/zakirose-archive/main/vm"
 say() { printf '\033[1;38;2;216;103;63m›\033[0m %s\n' "$1"; }
@@ -60,8 +62,8 @@ Requires=zr-nvme.service
 [Service]
 EnvironmentFile=$ENVF
 ExecStartPre=/bin/mkdir -p $MNT $ROOT
-ExecStart=$LUCID daemon --fs $FS --user \${LL_USER} --password \${LL_PASSWORD} --mount-point $MNT --root-path $ROOT
-ExecStop=$LUCID exit
+ExecStart=$LUCID daemon --fs $FS --user \${LL_USER} --password \${LL_PASSWORD} --mount-point $MNT --root-path $ROOT $IOPT
+ExecStop=$LUCID $IOPT exit
 Restart=on-failure
 RestartSec=30
 [Install]
@@ -73,7 +75,7 @@ if [ -z "$(sudo ls -A "$MNT" 2>/dev/null)" ]; then
   echo; echo "LucidLink didn't mount $FS. Recent log:"; sudo journalctl -u "lucid-$NAME" -n 20 --no-pager
   echo "If the username or password was wrong:  sudo rm $ENVF  and run this again."; exit 1
 fi
-say "$FS is mounted at $MNT"; sudo "$LUCID" status 2>/dev/null | head -5 || true
+say "$FS is mounted at $MNT"; sudo "$LUCID" $IOPT status 2>/dev/null | head -5 || true
 
 # 4. rclone + the Google Drive connection (copied from your rclone settings on this server)
 command -v rclone >/dev/null || { say "Installing rclone"; curl -fsSL https://rclone.org/install.sh | sudo bash >/dev/null; }
@@ -88,14 +90,15 @@ fi
 sudo env RCLONE_CONFIG=/etc/zr/rclone.conf rclone lsd "GoogleDrive:ZR Archive" --max-depth 1 >/dev/null || { echo "The Google Drive connection didn't work."; exit 1; }
 
 # 5. the drop folder and the worker
-sudo mkdir -p "$MNT/GoogleDriveBackup"
+if ! sudo test -d "$MNT/GoogleDriveBackup"; then
+  sudo mkdir -p "$MNT/GoogleDriveBackup" 2>/dev/null || { echo "Create the folder $NAME → GoogleDriveBackup on your Mac (this server's LucidLink user can only read), then run this again."; exit 1; }
+fi
 sudo touch /etc/zr/drops.txt; sudo grep -qx "$MNT/GoogleDriveBackup" /etc/zr/drops.txt || echo "$MNT/GoogleDriveBackup" | sudo tee -a /etc/zr/drops.txt >/dev/null
 sudo mkdir -p /opt/zr; sudo curl -fsSL "$RAW/zr-lucid-worker.sh" -o /opt/zr/zr-lucid-worker.sh; sudo chmod +x /opt/zr/zr-lucid-worker.sh
 sudo tee /etc/systemd/system/zr-lucid-worker.service >/dev/null <<EOF
 [Unit]
 Description=Zaki Rose Archive: LucidLink → Google Drive worker
-After=lucid-$NAME.service network-online.target
-Wants=lucid-$NAME.service
+After=network-online.target lucid-gold.service lucid-blue.service
 [Service]
 Environment=RCLONE_CONFIG=/etc/zr/rclone.conf
 ExecStart=/opt/zr/zr-lucid-worker.sh

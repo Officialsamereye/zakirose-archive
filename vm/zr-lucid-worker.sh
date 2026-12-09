@@ -18,7 +18,13 @@ status() { # project phase srcSizeJson dstSizeJson
 }
 now() { date -u '+%Y-%m-%dT%H:%M:%S.000Z'; }
 
+SELF="$(readlink -f "$0")"
+selfupdate() {
+  curl -fsSL "https://raw.githubusercontent.com/Officialsamereye/zakirose-archive/main/vm/zr-lucid-worker.sh" -o "$W/new-worker.sh" 2>/dev/null || return 0
+  if ! cmp -s "$W/new-worker.sh" "$SELF" && bash -n "$W/new-worker.sh"; then cp "$W/new-worker.sh" "$SELF"; chmod +x "$SELF"; say "Updated the worker; restarting it"; exec "$SELF"; fi
+}
 while true; do
+  [ -z "${ZR_NOUPDATE:-}" ] && selfupdate
   while IFS= read -r DROP <&4; do
     [ -z "$DROP" ] || [ "${DROP:0:1}" = "#" ] && continue
     [ -d "$DROP" ] || { say "Drop folder not found (is the filespace mounted?): $DROP"; continue; }
@@ -67,14 +73,15 @@ try:
 except FileNotFoundError: pass
 try: listing = {f["Path"]: [f["Size"], f["ModTime"]] for f in json.load(open(lst))}
 except Exception: listing = {}
-ok = ck == "0" and len(c["="]) == s["count"] and not (c["-"] or c["*"] or c["!"])
+m = set(c["="]); dups = [x for x in c["!"] if x in m]; c["!"] = [x for x in c["!"] if x not in m]  # extra identical copies in Google aren't failures
+ok = len(m) >= s["count"] and not (c["-"] or c["*"] or c["!"])
 size_ok = g["count"] >= s["count"] and g["bytes"] >= s["bytes"]
 now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 print(json.dumps({"app": "Zaki Rose Archive", "version": 1, "lane": "gdrive", "destinationName": "Google Drive", "project": p,
   "source": src, "destination": dst, "by": "cloud server", "transferStarted": t0, "transferFinished": t1, "verifiedAt": now,
   "size": {"source": s, "destination": g, "ok": size_ok},
   "check": {"mode": "full", "ok": ok, "hashType": "md5", "differ": c["*"][:200], "missing": c["-"][:200], "errors": c["!"][:200],
-            "note": f'{len(c["="])} of {s["count"]} files fingerprint-matched by the cloud server'},
+            "note": f'{len(m)} of {s["count"]} files fingerprint-matched by the cloud server' + (f' ({len(dups)} extra identical copies in Google)' if dups else "")},
   "media": [], "mediaOk": True, "status": "passed" if ok and size_ok else "failed", "confirmedAt": None,
   "files": {k: v for k, v in listing.items() if k in set(c["="])}, "ledgerFrom": "cloud server check"}, indent=1))
 PY

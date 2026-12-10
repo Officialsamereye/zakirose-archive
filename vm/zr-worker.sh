@@ -16,7 +16,20 @@ HOMEDIR="$HOME/zr"; W="$HOMEDIR/work"; LOG="$HOMEDIR/worker.log"
 mkdir -p "$W"
 EX=(--exclude ".DS_Store" --exclude "._*" --exclude "Thumbs.db" --exclude "desktop.ini" --exclude ".lucid*" --exclude "*.partial")
 say() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
-HBDIR="$GD/_Archive Reports/Cloud status"
+HBDIR="$GD/_Archive Reports/Cloud status"; PRIO_DIR="$HBDIR"; PRIO_REP="$GD/_Archive Reports"
+prio_active() { # prints the Google-priority projects that aren't verified in Google yet, one per line
+  local C; C=$(rclone cat "$PRIO_DIR/_control.json" 2>/dev/null || true)
+  [ -z "$C" ] && return 0
+  printf '%s' "$C" | python3 -c 'import json,sys
+try: print("\n".join(json.load(sys.stdin).get("googlePriority", [])))
+except Exception: pass' | while IFS= read -r PP; do
+    [ -z "$PP" ] && continue
+    rclone cat "$PRIO_REP/$PP.json" 2>/dev/null | python3 -c 'import json,sys
+try: sys.exit(0 if json.load(sys.stdin).get("status") == "passed" else 1)
+except Exception: sys.exit(1)' || echo "$PP"
+  done
+}
+
 hb() { printf '{"server":"zr-bridge","phase":"%s","project":"%s","at":"%s"}' "$1" "${2:-}" "$(date -u '+%Y-%m-%dT%H:%M:%S.000Z')" > "$W/hb.json"; rclone copyto "$W/hb.json" "$HBDIR/_server-zr-bridge.json" 2>>"$LOG"; }
 
 cat > "$W/zr_check.py" <<'PY'
@@ -97,13 +110,17 @@ selfupdate() {
 
 while true; do
   [ -z "${ZR_NOUPDATE:-}" ] && selfupdate
-  say "Copying Dropbox → Google Drive"; hb copying
+  PRIO=$(prio_active | paste -sd, -)
   LOGSZ=$(stat -c %s "$HOMEDIR/copy.log" 2>/dev/null || echo 0)
-  rclone copy "$DBX" "$GD" --exclude "/_Archive Reports/**" "${EX[@]}" \
+  if [ -n "$PRIO" ]; then # Google priority: only send the priority projects' Dropbox parts; everything else waits
+    say "Google priority: $PRIO. Holding other Dropbox → Google copies"; hb priority "$PRIO"
+    FILT=(--exclude "/_Archive Reports/**"); IFS=',' read -ra PL <<< "$PRIO"; for PP in "${PL[@]}"; do FILT+=(--include "/$PP/**"); done; FILT+=(--exclude "*")
+  else say "Copying Dropbox → Google Drive"; hb copying; FILT=(--exclude "/_Archive Reports/**"); fi
+  rclone copy "$DBX" "$GD" "${FILT[@]}" "${EX[@]}" \
     --transfers 8 --checkers 16 --drive-chunk-size 64M --drive-stop-on-upload-limit \
     --stats 10m --stats-one-line --log-file "$HOMEDIR/copy.log" --log-level INFO &
   CP=$!
-  while kill -0 $CP 2>/dev/null; do for i in $(seq 60); do kill -0 $CP 2>/dev/null || break; sleep 5; done; kill -0 $CP 2>/dev/null && hb copying; done
+  while kill -0 $CP 2>/dev/null; do for i in $(seq 60); do kill -0 $CP 2>/dev/null || break; sleep 5; done; kill -0 $CP 2>/dev/null && { [ -n "$PRIO" ] && hb priority "$PRIO" || hb copying; }; done
   wait $CP; RC=$?
   if tail -c +$((LOGSZ+1)) "$HOMEDIR/copy.log" 2>/dev/null | grep -qiE 'uploadLimitExceeded|rate limit exceeded|upload limit'; then LIMITED=1; hb limit; else LIMITED=; fi
   say "Copy pass finished (exit $RC)${LIMITED:+ · Google daily upload limit reached}"
@@ -137,7 +154,7 @@ while true; do
     rclone copyto "$W/result.json" "$RES/$P.json" 2>>"$LOG"
     say "$P: $(python3 "$W/zr_check.py" say "$W/result.json")"
   done 3< "$W/projects.txt"
-  [ -n "${LIMITED:-}" ] && hb limit || hb idle
+  if [ -n "${LIMITED:-}" ]; then hb limit; elif [ -n "$PRIO" ]; then hb priority "$PRIO"; else hb idle; fi
   say "Pass complete; next pass in 30 minutes"
   sleep "${ZR_SLEEP:-1800}"
 done

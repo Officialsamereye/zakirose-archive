@@ -22,6 +22,19 @@ hb() { # heartbeat the Mac app shows: phase [project]
   rclone copyto "$W/hb.json" "$STAT/_server-zr-lucid.json" 2>>"$LOG"
 }
 LIMIT_RE='uploadLimitExceeded|rate limit exceeded|upload limit'
+PRIO_DIR="$STAT"; PRIO_REP="$REP"
+prio_active() { # prints the Google-priority projects that aren't verified in Google yet, one per line
+  local C; C=$(rclone cat "$PRIO_DIR/_control.json" 2>/dev/null || true)
+  [ -z "$C" ] && return 0
+  printf '%s' "$C" | python3 -c 'import json,sys
+try: print("\n".join(json.load(sys.stdin).get("googlePriority", [])))
+except Exception: pass' | while IFS= read -r PP; do
+    [ -z "$PP" ] && continue
+    rclone cat "$PRIO_REP/$PP.json" 2>/dev/null | python3 -c 'import json,sys
+try: sys.exit(0 if json.load(sys.stdin).get("status") == "passed" else 1)
+except Exception: sys.exit(1)' || echo "$PP"
+  done
+}
 
 
 SELF="$(readlink -f "$0")"
@@ -31,10 +44,12 @@ selfupdate() {
 }
 while true; do
   [ -z "${ZR_NOUPDATE:-}" ] && selfupdate
+  PRIO=$(prio_active); [ -n "$PRIO" ] && say "Google priority: $(echo "$PRIO" | paste -sd, -)"
   while IFS= read -r DROP <&4; do
     [ -z "$DROP" ] || [ "${DROP:0:1}" = "#" ] && continue
     [ -d "$DROP" ] || { say "Drop folder not found (is the filespace mounted?): $DROP"; continue; }
-    find "$DROP" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\n' | sort > "$W/projects.txt"
+    find "$DROP" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\n' | sort > "$W/all.txt"
+    { grep -Fxf <(printf '%s\n' "$PRIO") "$W/all.txt"; grep -vFxf <(printf '%s\n' "$PRIO") "$W/all.txt"; } > "$W/projects.txt" 2>/dev/null || cp "$W/all.txt" "$W/projects.txt"
     while IFS= read -r P <&3; do
       SRC="$DROP/$P"; DST="$GD/$P"
       S=$(rclone size "$SRC" --json "${EX[@]}" 2>>"$LOG") || { say "$P: couldn't measure on LucidLink"; continue; }
@@ -51,6 +66,9 @@ else: print("work")
 PY
 )
       [ "$ACT" != "work" ] && continue
+      if [ -n "$PRIO" ] && ! printf '%s\n' "$PRIO" | grep -Fxq "$P"; then # waits its turn behind the Google-priority project(s)
+        status "$P" held "$S" "$(rclone size "$DST" --json "${EX[@]}" 2>/dev/null || echo '{}')"; continue
+      fi
       G=$(rclone size "$DST" --json "${EX[@]}" 2>/dev/null || echo '{"count":0,"bytes":0}')
       status "$P" sending "$S" "$G"; hb sending "$P"
       say "$P: sending to Google Drive"

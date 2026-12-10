@@ -679,6 +679,8 @@ async function pollServers() {
       try { const r = await afetch(serveUrl(dir, f.Name), {cache: "no-store"}); if (r.ok) out[f.Name.slice(8, -5)] = await r.json(); } catch {}
     }
     st.servers = out;
+    try { const r = await afetch(serveUrl(dir, "_control.json"), {cache: "no-store"}); st.priority = r.ok ? ((await r.json()).googlePriority || []) : []; } catch {}
+    for (const name of st.priority || []) { const r = st.reports.gdrive.get(name); if (r && r.status === "passed") await setPriority(name, false).catch(() => {}); } // done: next in line
     // live Google size for projects the cloud server is sending
     for (const lane of ["gdrive"]) if (cloudLane(lane)) for (const name of st.drops[lane]) {
       const c = st.cloudStat[name]; if (!c || c.phase === "done" || Date.now() - ((c.live || {}).at || 0) < 180e3) continue;
@@ -686,16 +688,25 @@ async function pollServers() {
     }
   } finally { st.busy.delete("servers"); }
 }
+// Google priority: the cloud servers send these to Google first; everything else waits (Dropbox archiving carries on).
+async function setPriority(name, on) {
+  const dir = join(reportsFs("gdrive"), "Cloud status");
+  const list = new Set(st.priority || []); on ? list.add(name) : list.delete(name);
+  await uploadText(dir, "_control.json", JSON.stringify({googlePriority: [...list], updatedAt: new Date().toISOString()}, null, 1));
+  st.priority = [...list]; log(on ? `${name}: Google priority on; the cloud servers send it first and hold everything else` : `${name}: Google priority off`, "g"); render();
+}
 function serversHtml() {
   if (!usesCloud()) return "";
+  const pri = (st.priority || []).length ? `<div class="lane"><span class="dot on"></span><strong>Google priority</strong> <span>· ${(st.priority).map(esc).join(", ")} first; everything else waits its turn (Dropbox archiving carries on)</span></div>` : "";
   const names = Object.keys(st.servers || {}).sort();
-  if (!names.length) return `<div class="lane"><span class="dot off"></span><strong>Cloud servers</strong> <span>· no heartbeat yet (they report after their next pass starts)</span></div>`;
+  if (!names.length) return pri + `<div class="lane"><span class="dot off"></span><strong>Cloud servers</strong> <span>· no heartbeat yet (they report after their next pass starts)</span></div>`;
   return names.map(n => {
     const h = st.servers[n], age = (Date.now() - Date.parse(h.at || 0)) / 60e3, stale = !(age < 45);
     const what = h.phase === "limit" ? `Google's daily upload limit reached${h.until ? `, resumes ~${new Date(h.until).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"})}` : ""}`
       : h.phase === "sending" ? `sending <b>${esc(h.project || "")}</b> to Google Drive` : h.phase === "copying" ? "copying Dropbox → Google Drive"
-      : h.phase === "checking" ? `fingerprint-checking <b>${esc(h.project || "")}</b>` : h.phase === "idle" ? "idle, next pass soon" : esc(h.phase || "");
-    return `<div class="lane"><span class="dot ${stale ? "off" : "on"}"></span><strong>${esc(n)}</strong> <span>· ${what} · ${stale ? `<span class="bad">not heard from in ${age >= 120 ? Math.round(age / 60) + " h" : Math.round(age) + " min"}</span>` : `updated ${Math.max(0, Math.round(age))} min ago`}</span></div>`;
+      : h.phase === "checking" ? `fingerprint-checking <b>${esc(h.project || "")}</b>` : h.phase === "priority" ? `holding Google uploads for <b>${esc(h.project || "")}</b> (Google priority)`
+      : h.phase === "idle" ? "idle, next pass soon" : esc(h.phase || "");
+    return (n === names[0] ? pri : "") + `<div class="lane"><span class="dot ${stale ? "off" : "on"}"></span><strong>${esc(n)}</strong> <span>· ${what} · ${stale ? `<span class="bad">not heard from in ${age >= 120 ? Math.round(age / 60) + " h" : Math.round(age) + " min"}</span>` : `updated ${Math.max(0, Math.round(age))} min ago`}</span></div>`;
   }).join("");
 }
 function run(key, fn) {
@@ -1739,6 +1750,7 @@ function cardHtml(it) {
     const pct = tot ? Math.min(100, sent / tot * 100) : 0;
     const what = state === "cloudcheck" ? `Fingerprinting every file against LucidLink${c.checked ? ` · <b>${c.checked.toLocaleString()}</b> of ${((c.total || {}).count || 0).toLocaleString()}` : ""}`
       : srv || c.phase === "waiting" || c.phase === "limit" ? `Google's daily upload limit reached; ${srv && srv.until ? `resumes ~${new Date(srv.until).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"})}` : "continues on the next pass"}`
+      : c.phase === "held" ? `Waiting its turn: ${(st.priority || []).map(esc).join(", ")} has Google priority`
       : c.phase === "sending" ? "Sending from the cloud server" : "Waiting for the cloud server";
     body = `${tot ? `<div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div>` : ""}<div class="meta">${tot ? `<span><b>${pct.toFixed(1)}%</b></span><span><b>${fmtB(sent)}</b> of ${fmtB(tot)} in Google Drive</span>` : ""}<span>${what}</span>${c.at ? `<span>Updated ${when(c.at)}</span>` : ""}</div>`;
   } else if (state === "media") {
@@ -1761,6 +1773,7 @@ function cardHtml(it) {
   if (state === "attention" && rep?.incError) { btns.push(`<button class="btn" data-a="recheck">Check changed files again</button>`); }
   else if (state === "attention" && !rep?.confirmedAt) { if (rep) btns.push(`<a class="btn" href="#" data-report='${esc(JSON.stringify([lane, name]))}' style="text-decoration:none">View report</a>`); btns.push(`<button class="btn" data-a="retry">Try again</button>`); }
   if (state === "transferring" || state === "verifying") btns.push(`<button class="btn" data-a="pause">Pause</button>`);
+  if (state === "cloud" || state === "cloudcheck") btns.push((st.priority || []).includes(name) ? `<button class="btn" data-a="unprio">★ Google priority · turn off</button>` : `<button class="btn" data-a="prio">Give Google priority</button>`);
   if (state === "paused") btns.push(`<button class="btn" data-a="resume">Resume</button>`);
   if (state === "queued" && !st.settings.autoStart) btns.push(`<button class="btn primary" data-a="start">Start</button>`);
   const copy = latestJob("copy", lane, name);
@@ -1797,6 +1810,7 @@ $("#pipeline").addEventListener("click", e => {
   if (a === "retry") retryProject(lane, name);
   if (a === "recheck") { const r = st.reports[lane].get(name); if (r) { r.incError = null; writeReport(lane, r); st.lastWatch.delete(lane + "|" + name); render(); } }
   if (a === "pause") stopProject(lane, name);
+  if (a === "prio" || a === "unprio") setPriority(name, a === "prio").catch(e => toast("Couldn't change priority: " + e.message));
   if (a === "resume") resumeProject(lane, name);
   if (a === "start") run(lane + "|" + name, () => startCopy(lane, name));
 });
@@ -1943,7 +1957,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.38";
+const PAGE_VERSION = "1.39";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

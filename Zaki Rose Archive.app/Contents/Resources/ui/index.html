@@ -599,7 +599,7 @@ function projectState(lane, name) {
   if (rep && rep.confirmedAt) return "archived";
   if (cloudLane(lane) && !(rep && rep.status === "passed")) {
     if (rep && rep.status === "failed") return "attention";
-    const c = st.cloudStat[name]; return c && c.phase === "checking" ? "cloudcheck" : "cloud";
+    const c = st.cloudStat[name]; if (c && c.live && c.live.at > Date.parse(c.at || 0) && c.phase === "checking") return "cloudcheck"; return c && c.phase === "checking" ? "cloudcheck" : "cloud";
   }
   if (copy && !copy.status.finished) return "transferring";
   if (ver && !ver.status.finished) return "verifying";
@@ -665,6 +665,38 @@ async function pollCloud(name) {
     st.cloudStat[name] = r.ok ? {...(await r.json()), polled: Date.now()} : {phase: "queued", polled: Date.now()};
   } catch { st.cloudStat[name] = {...(st.cloudStat[name] || {}), polled: Date.now()}; }
   finally { st.busy.delete(k); }
+}
+// Heartbeats the cloud servers write to Google Drive: _Archive Reports/Cloud status/_server-<name>.json
+const usesCloud = () => !!(st.settings.backup.cloud || st.settings.lanes.gdrive.cloud);
+async function pollServers() {
+  if (!usesCloud() || !st.remotes.includes(st.settings.lanes.gdrive.remote) || st.busy.has("servers") || Date.now() - (st.serversAt || 0) < 60e3) return;
+  st.busy.add("servers"); st.serversAt = Date.now();
+  try {
+    const dir = join(reportsFs("gdrive"), "Cloud status");
+    const l = await rc("operations/list", {fs: dir, remote: "", opt: {filesOnly: true}}).catch(() => ({list: []}));
+    const out = {};
+    for (const f of (l.list || []).filter(x => /^_server-.+\.json$/.test(x.Name))) {
+      try { const r = await afetch(serveUrl(dir, f.Name), {cache: "no-store"}); if (r.ok) out[f.Name.slice(8, -5)] = await r.json(); } catch {}
+    }
+    st.servers = out;
+    // live Google size for projects the cloud server is sending
+    for (const lane of ["gdrive"]) if (cloudLane(lane)) for (const name of st.drops[lane]) {
+      const c = st.cloudStat[name]; if (!c || c.phase === "done" || Date.now() - ((c.live || {}).at || 0) < 180e3) continue;
+      try { const z = await rc("operations/size", {fs: join(laneFs(lane), name)}); c.live = {count: z.count, bytes: z.bytes, at: Date.now()}; } catch {}
+    }
+  } finally { st.busy.delete("servers"); }
+}
+function serversHtml() {
+  if (!usesCloud()) return "";
+  const names = Object.keys(st.servers || {}).sort();
+  if (!names.length) return `<div class="lane"><span class="dot off"></span><strong>Cloud servers</strong> <span>· no heartbeat yet (they report after their next pass starts)</span></div>`;
+  return names.map(n => {
+    const h = st.servers[n], age = (Date.now() - Date.parse(h.at || 0)) / 60e3, stale = !(age < 45);
+    const what = h.phase === "limit" ? `Google's daily upload limit reached${h.until ? `, resumes ~${new Date(h.until).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"})}` : ""}`
+      : h.phase === "sending" ? `sending <b>${esc(h.project || "")}</b> to Google Drive` : h.phase === "copying" ? "copying Dropbox → Google Drive"
+      : h.phase === "checking" ? `fingerprint-checking <b>${esc(h.project || "")}</b>` : h.phase === "idle" ? "idle, next pass soon" : esc(h.phase || "");
+    return `<div class="lane"><span class="dot ${stale ? "off" : "on"}"></span><strong>${esc(n)}</strong> <span>· ${what} · ${stale ? `<span class="bad">not heard from in ${age >= 120 ? Math.round(age / 60) + " h" : Math.round(age) + " min"}</span>` : `updated ${Math.max(0, Math.round(age))} min ago`}</span></div>`;
+  }).join("");
 }
 function run(key, fn) {
   st.busy.add(key);
@@ -1491,7 +1523,7 @@ function render() {
       + ((s.extraDrops || {})[l] || []).map(x => { const xe = st.errors.get("drop|" + l + "|" + x), nx = st.drops[l].filter(n => st.dropSrc.get(l + "|" + n) === x).length;
         return `<div class="lane"><span class="dot ${conn && !xe ? "on" : "off"}"></span><span class="path">${esc(shareOf(x))}/${esc(baseName(x))}</span> → <strong>${esc(LANES[l])}</strong> <span class="path">${esc(s.lanes[l].path)}</span>
         ${xe ? `<span class="bad">· ${/permit|denied/i.test(xe) ? "macOS is blocking access" : "drop folder not found (is the share mounted?)"}</span>` : `<span>· ${nx} project${nx === 1 ? "" : "s"} seen</span>`}</div>`; }).join("");
-  }).join("");
+  }).join("") + serversHtml();
   // pipeline
   const items = [];
   for (const lane of Object.keys(LANES)) for (const name of st.drops[lane]) {
@@ -1702,10 +1734,11 @@ function cardHtml(it) {
       ${g.errors ? `<span class="warn">${g.errors} retr${g.errors > 1 ? "ies" : "y"}</span>` : ""}</div>
       ${files.length ? `<div class="files">${files.map(esc).join("  ·  ")}</div>` : ""}`;
   } else if (state === "cloud" || state === "cloudcheck") {
-    const c = st.cloudStat[name] || {}, tot = (c.total || {}).bytes || size?.bytes || 0, sent = (c.sent || {}).bytes || 0;
+    const c = st.cloudStat[name] || {}, tot = (c.total || {}).bytes || size?.bytes || 0, sent = Math.max((c.sent || {}).bytes || 0, (c.live || {}).bytes || 0);
+    const srv = Object.values(st.servers || {}).find(h => h.project === name && h.phase === "limit");
     const pct = tot ? Math.min(100, sent / tot * 100) : 0;
     const what = state === "cloudcheck" ? `Fingerprinting every file against LucidLink${c.checked ? ` · <b>${c.checked.toLocaleString()}</b> of ${((c.total || {}).count || 0).toLocaleString()}` : ""}`
-      : c.phase === "waiting" ? "Google's daily upload limit reached; continues on the next pass"
+      : srv || c.phase === "waiting" || c.phase === "limit" ? `Google's daily upload limit reached; ${srv && srv.until ? `resumes ~${new Date(srv.until).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"})}` : "continues on the next pass"}`
       : c.phase === "sending" ? "Sending from the cloud server" : "Waiting for the cloud server";
     body = `${tot ? `<div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div>` : ""}<div class="meta">${tot ? `<span><b>${pct.toFixed(1)}%</b></span><span><b>${fmtB(sent)}</b> of ${fmtB(tot)} in Google Drive</span>` : ""}<span>${what}</span>${c.at ? `<span>Updated ${when(c.at)}</span>` : ""}</div>`;
   } else if (state === "media") {
@@ -1903,13 +1936,14 @@ async function tick() {
     await watchdog().catch(() => {});
     await watchVerified();
     await advanceBackups();
+    pollServers().catch(() => {});
   } catch (e) {
     if (st.online) log("Lost connection to the engine", "e");
     st.online = false; $("#engDot").className = "dot off"; $("#engTxt").textContent = "Engine stopped · reopen the app";
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.37";
+const PAGE_VERSION = "1.38";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

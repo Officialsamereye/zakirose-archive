@@ -17,6 +17,12 @@ status() { # project phase srcSizeJson dstSizeJson
   rclone copyto "$W/status.json" "$STAT/$1.json" 2>>"$LOG"
 }
 now() { date -u '+%Y-%m-%dT%H:%M:%S.000Z'; }
+hb() { # heartbeat the Mac app shows: phase [project]
+  printf '{"server":"zr-lucid","phase":"%s","project":"%s","at":"%s"}' "$1" "${2:-}" "$(now)" > "$W/hb.json"
+  rclone copyto "$W/hb.json" "$STAT/_server-zr-lucid.json" 2>>"$LOG"
+}
+LIMIT_RE='uploadLimitExceeded|rate limit exceeded|upload limit'
+
 
 SELF="$(readlink -f "$0")"
 selfupdate() {
@@ -46,17 +52,27 @@ PY
 )
       [ "$ACT" != "work" ] && continue
       G=$(rclone size "$DST" --json "${EX[@]}" 2>/dev/null || echo '{"count":0,"bytes":0}')
-      status "$P" sending "$S" "$G"
+      status "$P" sending "$S" "$G"; hb sending "$P"
       say "$P: sending to Google Drive"
-      T0=$(now)
+      T0=$(now); LOGSZ=$(stat -c %s "$W/copy.log" 2>/dev/null || echo 0)
       rclone copy "$SRC" "$DST" "${EX[@]}" --transfers 4 --checkers 8 --drive-chunk-size 64M --drive-stop-on-upload-limit \
-        --stats 10m --stats-one-line --log-file "$W/copy.log" --log-level INFO
+        --stats 10m --stats-one-line --log-file "$W/copy.log" --log-level INFO &
+      CP=$!
+      while kill -0 $CP 2>/dev/null; do  # live progress for the Mac app every 5 minutes
+        for i in $(seq 60); do kill -0 $CP 2>/dev/null || break; sleep 5; done
+        kill -0 $CP 2>/dev/null || break
+        G=$(rclone size "$DST" --json "${EX[@]}" 2>/dev/null) && status "$P" sending "$S" "$G"; hb sending "$P"
+      done
+      wait $CP
       T1=$(now)
       G=$(rclone size "$DST" --json "${EX[@]}" 2>/dev/null || echo '{"count":0,"bytes":0}')
       if ! python3 -c 'import json,sys;s,g=json.loads(sys.argv[1]),json.loads(sys.argv[2]);sys.exit(0 if g["count"]>=s["count"] and g["bytes"]>=s["bytes"] else 1)' "$S" "$G"; then
-        status "$P" waiting "$S" "$G"; say "$P: Google doesn't have every file yet (daily limit?); continues next pass"; continue
+        if tail -c +$((LOGSZ+1)) "$W/copy.log" 2>/dev/null | grep -qiE "$LIMIT_RE"; then
+          status "$P" limit "$S" "$G"; hb limit "$P"; say "$P: Google's daily upload limit reached; continues next pass"
+        else status "$P" waiting "$S" "$G"; say "$P: Google doesn't have every file yet; continues next pass"; fi
+        continue
       fi
-      status "$P" checking "$S" "$G"
+      status "$P" checking "$S" "$G"; hb checking "$P"
       say "$P: fingerprint-checking every file against LucidLink"
       rm -f "$W/combined.txt" "$W/list.json"
       rclone check "$SRC" "$DST" --one-way --combined "$W/combined.txt" "${EX[@]}" --checkers 8 2>>"$LOG"; CK=$?
@@ -91,6 +107,7 @@ PY
       say "$P: $ST"
     done 3< "$W/projects.txt"
   done 4< "$DROPS_FILE"
+  [ "$(python3 -c 'import json;print(json.load(open("'"$W"'/hb.json")).get("phase",""))' 2>/dev/null)" = limit ] || hb idle
   say "Pass complete; next pass in 30 minutes"
   sleep "${ZR_SLEEP:-1800}"
 done

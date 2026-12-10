@@ -16,6 +16,8 @@ HOMEDIR="$HOME/zr"; W="$HOMEDIR/work"; LOG="$HOMEDIR/worker.log"
 mkdir -p "$W"
 EX=(--exclude ".DS_Store" --exclude "._*" --exclude "Thumbs.db" --exclude "desktop.ini" --exclude ".lucid*" --exclude "*.partial")
 say() { echo "$(date '+%F %T') $*" | tee -a "$LOG"; }
+HBDIR="$GD/_Archive Reports/Cloud status"
+hb() { printf '{"server":"zr-bridge","phase":"%s","project":"%s","at":"%s"}' "$1" "${2:-}" "$(date -u '+%Y-%m-%dT%H:%M:%S.000Z')" > "$W/hb.json"; rclone copyto "$W/hb.json" "$HBDIR/_server-zr-bridge.json" 2>>"$LOG"; }
 
 cat > "$W/zr_check.py" <<'PY'
 import sys, json, datetime
@@ -95,11 +97,16 @@ selfupdate() {
 
 while true; do
   [ -z "${ZR_NOUPDATE:-}" ] && selfupdate
-  say "Copying Dropbox → Google Drive"
+  say "Copying Dropbox → Google Drive"; hb copying
+  LOGSZ=$(stat -c %s "$HOMEDIR/copy.log" 2>/dev/null || echo 0)
   rclone copy "$DBX" "$GD" --exclude "/_Archive Reports/**" "${EX[@]}" \
     --transfers 8 --checkers 16 --drive-chunk-size 64M --drive-stop-on-upload-limit \
-    --stats 10m --stats-one-line --log-file "$HOMEDIR/copy.log" --log-level INFO
-  say "Copy pass finished (exit $?)"
+    --stats 10m --stats-one-line --log-file "$HOMEDIR/copy.log" --log-level INFO &
+  CP=$!
+  while kill -0 $CP 2>/dev/null; do for i in $(seq 60); do kill -0 $CP 2>/dev/null || break; sleep 5; done; kill -0 $CP 2>/dev/null && hb copying; done
+  wait $CP; RC=$?
+  if tail -c +$((LOGSZ+1)) "$HOMEDIR/copy.log" 2>/dev/null | grep -qiE 'uploadLimitExceeded|rate limit exceeded|upload limit'; then LIMITED=1; hb limit; else LIMITED=; fi
+  say "Copy pass finished (exit $RC)${LIMITED:+ · Google daily upload limit reached}"
 
   rclone lsf "$DBX" --dirs-only 2>>"$LOG" | sed 's#/$##' | grep -v '^_Archive Reports$' > "$W/projects.txt"
   while IFS= read -r P <&3; do
@@ -120,7 +127,7 @@ while true; do
         rclone checksum md5 "$W/sums.md5" "$GD/$P" --one-way --combined "$W/combined.txt" 2>>"$LOG"
         python3 "$W/zr_check.py" retry "$P" "$D" "$PREV" "$W/sums.md5" "$W/combined.txt" > "$W/result.json" ;;
       *)
-        say "$P: fingerprint-checking Google Drive against Dropbox"
+        say "$P: fingerprint-checking Google Drive against Dropbox"; hb checking "$P"
         rm -f "$W/sums.md5" "$W/combined.txt" "$W/listing.txt"
         rclone lsf -R --files-only "$DBX/$P" "${EX[@]}" > "$W/listing.txt" 2>>"$LOG"
         rclone md5sum "$DBX/$P" --download --checkers 8 "${EX[@]}" --output-file "$W/sums.md5" 2>>"$LOG"
@@ -130,6 +137,7 @@ while true; do
     rclone copyto "$W/result.json" "$RES/$P.json" 2>>"$LOG"
     say "$P: $(python3 "$W/zr_check.py" say "$W/result.json")"
   done 3< "$W/projects.txt"
+  [ -n "${LIMITED:-}" ] && hb limit || hb idle
   say "Pass complete; next pass in 30 minutes"
   sleep "${ZR_SLEEP:-1800}"
 done

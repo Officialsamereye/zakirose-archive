@@ -98,6 +98,7 @@ header{position:sticky;top:0;z-index:20;background:rgba(19,25,44,.9);backdrop-fi
 .vbox .t{color:var(--muted);font-size:11px;letter-spacing:.1em;text-transform:uppercase}
 .vbox .r{margin-top:3px;font-weight:600}
 .ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+.olink{display:inline-block;margin-right:10px;font-weight:600;color:inherit;text-decoration:underline;text-underline-offset:3px;white-space:nowrap}.olink.wait{color:var(--muted);text-decoration:none;font-weight:400}
 .cl{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:20px 22px;margin-bottom:16px}
 .cl-h{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.cl-h h3{margin:0;font-size:19px}
 .cl-k{display:grid;grid-template-columns:1.3fr 1fr 1fr 1fr 1fr;gap:12px;margin:16px 0}
@@ -484,6 +485,35 @@ function projFs(lane, name) { return join(projParent(lane, name), name); }
 function shareOf(path) { const parts = (path || "").replace(/\/+$/, "").split("/"); return parts[parts.length - 2] || ""; }
 function srcTag(lane, name) { const p = st.dropSrc.get(lane + "|" + name); return p ? ` <span class="badge b-queued" title="${esc(p)}">${esc(shareOf(p))}</span>` : ""; }
 function reportsFs(lane) { return join(laneFs(lane), st.settings.reportsFolder); }
+/* "Open" links: where each archived project lives now (Google Drive folder, and Dropbox while it still holds a copy) */
+const GIDS_KEY = "zra.gids", gidTried = new Map();
+const gids = (() => { try { return JSON.parse(localStorage.getItem(GIDS_KEY) || "{}"); } catch { return {}; } })();
+const googleFsOf = r => r.lane === "gdrive" ? laneFs("gdrive") : backupFs();
+const inGoogle = r => r.lane === "gdrive" ? r.status === "passed" : (!!r.dropboxClearedAt || (r.gverify || {}).status === "passed" || (r.backup || {}).status === "done");
+const inDropbox = r => r.lane === "dropbox" && !r.dropboxClearedAt;
+function googleId(r) {
+  const k = googleFsOf(r) + "|" + r.project;
+  if (gids[k]) return gids[k];
+  const t = gidTried.get(k);
+  if (t && Date.now() - t < 6e5) return null;
+  gidTried.set(k, Date.now());
+  rc("operations/stat", {fs: googleFsOf(r), remote: r.project, opt: {}}).then(j => {
+    const id = j && j.item && j.item.IsDir && j.item.ID;
+    if (id) { gids[k] = id; try { localStorage.setItem(GIDS_KEY, JSON.stringify(gids)); } catch {} render(); }
+  }).catch(() => {});
+  return null;
+}
+function dropboxUrl(r) {
+  const path = (st.settings.lanes.dropbox.path || "").split("/").filter(Boolean).concat(r.project);
+  return "https://www.dropbox.com/home/" + path.map(encodeURIComponent).join("/");
+}
+function openLinks(r) {
+  const out = [];
+  if (inGoogle(r)) { const id = googleId(r);
+    out.push(id ? `<a class="olink" href="https://drive.google.com/drive/folders/${encodeURIComponent(id)}" target="_blank" rel="noopener" title="Open ${esc(r.project)} in Google Drive">Google Drive ↗</a>` : `<span class="olink wait">Google Drive…</span>`); }
+  if (inDropbox(r)) out.push(`<a class="olink" href="${dropboxUrl(r)}" target="_blank" rel="noopener" title="Open ${esc(r.project)} in Dropbox">Dropbox ↗</a>`);
+  return out.join("") || `<span class="olink wait">—</span>`;
+}
 const cloudLane = lane => lane === "gdrive" && !!st.settings.lanes.gdrive.cloud; // the cloud server copies + fingerprints this lane
 function laneReady(lane) { const l = st.settings.lanes[lane]; return l.enabled && !!dropFs(lane) && st.remotes.includes(l.remote); }
 
@@ -1580,9 +1610,9 @@ function render() {
     $("#kLLt").style.display = "block"; $("#kLLt").style.left = (tgt / scale * 100) + "%";
   } else { $("#kLL").textContent = "—"; $("#kLLs").textContent = s.lucidRoot ? "Drive doesn't report its size" : "Choose a drop folder in Settings"; }
   // history
-  $("#history").innerHTML = hist.length ? `<div class="tablewrap"><table><tr><th>Project</th><th>Went to</th><th>Size</th><th>Files</th><th>Removed from LucidLink</th>${s.backup.enabled ? "<th>Google Drive</th>" : ""}<th>Proof</th></tr>
+  $("#history").innerHTML = hist.length ? `<div class="tablewrap"><table><tr><th>Project</th><th>Went to</th><th>Size</th><th>Files</th><th>Removed from LucidLink</th>${s.backup.enabled ? "<th>Google Drive</th>" : ""}<th>Open</th><th>Proof</th></tr>
     ${hist.map(r => `<tr><td>${esc(r.project)}</td><td>${esc(r.destinationName)}</td><td>${fmtB(r.size.source.bytes)}</td><td>${r.size.source.count.toLocaleString()}</td><td>${when(r.confirmedAt)}</td>${s.backup.enabled ? `<td>${r.lane !== "dropbox" ? "—" : r.backup?.status === "done" ? '<span class="ok">✓ Backed up</span>' : esc({copying: "Copying", failed: "Needs attention", waiting: "Next batch", queued: "Queued"}[bkState(r)])}</td>` : ""}
-    <td><a href="#" data-report='${esc(JSON.stringify([r.lane, r.project]))}'>Report</a></td></tr>`).join("")}</table></div>`
+    <td>${openLinks(r)}</td><td><a href="#" data-report='${esc(JSON.stringify([r.lane, r.project]))}'>Report</a></td></tr>`).join("")}</table></div>`
     : `<div class="empty" style="padding:22px">Nothing archived yet.</div>`;
   renderVerified();
   renderBackups();
@@ -1677,10 +1707,11 @@ function renderCost(m, usedTB) {
 function renderVerified() {
   const rows = [];
   for (const lane of Object.keys(LANES)) for (const name of st.drops[lane]) if (projectState(lane, name) === "ready") rows.push(st.reports[lane].get(name));
-  $("#verified").innerHTML = rows.length ? `<div class="tablewrap"><table><tr><th>Project</th><th>Went to</th><th>Size</th><th>Files</th><th>Verified</th>${st.settings.backup.enabled ? "<th>Google Drive</th>" : ""}<th></th></tr>
+  $("#verified").innerHTML = rows.length ? `<div class="tablewrap"><table><tr><th>Project</th><th>Went to</th><th>Size</th><th>Files</th><th>Verified</th>${st.settings.backup.enabled ? "<th>Google Drive</th>" : ""}<th>Open</th><th></th></tr>
     ${rows.map(r => `<tr data-lane="${r.lane}" data-name="${esc(r.project)}"><td><b>${esc(r.project)}</b><div style="font-size:12px;color:var(--ok)">✓ ${Object.keys(r.files || {}).length || r.size.source.count} files fingerprint-matched${(r.updates || []).length ? ` · ${r.updates.length} update${r.updates.length > 1 ? "s" : ""} checked` : ""}</div></td>
       <td>${esc(r.destinationName)}</td><td>${fmtB(r.size.source.bytes)}</td><td>${r.size.source.count.toLocaleString()}</td><td>${when(r.verifiedAt)}</td>
       ${st.settings.backup.enabled ? `<td>${r.lane !== "dropbox" ? "—" : r.backup?.status === "done" ? '<span class="ok">✓ Backed up</span>' : esc({copying: "Copying", failed: "Needs attention", waiting: "Next batch", queued: "Queued"}[bkState(r)])}</td>` : ""}
+      <td>${openLinks(r)}</td>
       <td style="white-space:nowrap"><a class="btn" href="#" data-report='${esc(JSON.stringify([r.lane, r.project]))}' style="text-decoration:none">Report</a>
       <button class="btn" data-vconfirm="1">Remove from LucidLink</button></td></tr>`).join("")}</table></div>`
     : `<div class="empty" style="padding:22px">Verified projects show up here.</div>`;
@@ -1957,7 +1988,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.39";
+const PAGE_VERSION = "1.40";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

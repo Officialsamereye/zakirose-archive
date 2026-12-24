@@ -54,14 +54,32 @@ while true; do
       SRC="$DROP/$P"; DST="$GD/$P"
       S=$(rclone size "$SRC" --json "${EX[@]}" 2>>"$LOG") || { say "$P: couldn't measure on LucidLink"; continue; }
       PREV=$(rclone cat "$REP/$P.json" 2>/dev/null || true)
-      ACT=$(python3 - "$S" "$PREV" <<'PY'
+      printf '%s' "$PREV" > "$W/prev.json"
+      rm -f "$W/src-now.json"
+      if python3 -c 'import json,sys;sys.exit(0 if json.load(open(sys.argv[1])).get("status")=="passed" else 1)' "$W/prev.json" 2>/dev/null; then
+        rclone lsjson "$SRC" -R --files-only "${EX[@]}" > "$W/src-now.json" 2>>"$LOG" || rm -f "$W/src-now.json"
+      fi
+      ACT=$(python3 - "$S" "$W/prev.json" "$W/src-now.json" <<'PY'
 import sys, json
 s = json.loads(sys.argv[1])
-try: prev = json.loads(sys.argv[2]) if sys.argv[2].strip() else None
+try: prev = json.load(open(sys.argv[2]))
 except Exception: prev = None
+try: now = json.load(open(sys.argv[3]))
+except Exception: now = None
 if s.get("count", 0) == 0: print("skip")
 elif prev and prev.get("confirmedAt"): print("skip")
-elif prev and prev.get("status") == "passed" and {k: prev["size"]["source"].get(k) for k in ("count", "bytes")} == {"count": s["count"], "bytes": s["bytes"]}: print("skip")
+elif prev and prev.get("status") == "passed":
+    # Already verified. Only new or changed files are a reason to send again. Files disappearing means the
+    # project is being removed from LucidLink (or was trimmed): there is nothing to send, and the passed
+    # report must stay as it is.
+    led = prev.get("files") or {}
+    if now is None or not led:
+        same = {k: prev["size"]["source"].get(k) for k in ("count", "bytes")} == {"count": s["count"], "bytes": s["bytes"]}
+        shrunk = s["count"] <= prev["size"]["source"].get("count", 0) and s["bytes"] <= prev["size"]["source"].get("bytes", 0)
+        print("skip" if same or shrunk else "work")
+    else:
+        fresh = [f for f in now if f["Path"] not in led or (led[f["Path"]][0] if isinstance(led[f["Path"]], list) else led[f["Path"]]) != f["Size"]]
+        print("work" if fresh else "skip")
 else: print("work")
 PY
 )
@@ -119,6 +137,23 @@ print(json.dumps({"app": "Zaki Rose Archive", "version": 1, "lane": "gdrive", "d
   "media": [], "mediaOk": True, "status": "passed" if ok and size_ok else "failed", "confirmedAt": None,
   "files": {k: v for k, v in listing.items() if k in set(c["="])}, "ledgerFrom": "cloud server check"}, indent=1))
 PY
+      # Never let a late or interrupted check replace a verified (or confirmed) report: if the project vanished or
+      # shrank on LucidLink while we worked, it is being removed and the earlier passed report is the record.
+      LATEST=$(rclone cat "$REP/$P.json" 2>/dev/null || true); printf '%s' "$LATEST" > "$W/latest.json"
+      if python3 - "$W/report.json" "$W/latest.json" "$SRC" <<'PY'
+import json, os, sys
+new = json.load(open(sys.argv[1]))
+try: old = json.load(open(sys.argv[2]))
+except Exception: old = None
+gone = not os.path.isdir(sys.argv[3])
+shrunk = False
+if old and old.get("status") == "passed":
+    try: shrunk = new["size"]["source"]["count"] < old["size"]["source"]["count"] or new["size"]["source"]["bytes"] < old["size"]["source"]["bytes"]
+    except Exception: pass
+keep = old and (old.get("confirmedAt") or (old.get("status") == "passed" and new["status"] != "passed" and (gone or shrunk)))
+sys.exit(0 if keep else 1)
+PY
+      then say "$P: left the verified report as it is (the project changed on LucidLink during the check; it is probably being removed)"; continue; fi
       rclone copyto "$W/report.json" "$REP/$P.json" 2>>"$LOG"
       ST=$(python3 -c 'import json,sys;r=json.load(open(sys.argv[1]));print(r["status"].upper(), r["check"]["note"], "| differ", len(r["check"]["differ"]), "missing", len(r["check"]["missing"]), "errors", len(r["check"]["errors"]))' "$W/report.json")
       status "$P" "$( [ "${ST%% *}" = PASSED ] && echo done || echo failed )" "$S" "$G"

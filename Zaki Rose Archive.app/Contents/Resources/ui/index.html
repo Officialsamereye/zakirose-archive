@@ -1416,7 +1416,7 @@ th{color:#7a6e6b;font-weight:500}.k{color:#7a6e6b}.big{font-size:18px;font-weigh
 <tr><td class="k">Verified</td><td>${when(r.verifiedAt)}</td></tr>
 <tr><td class="k">Files / size</td><td>Source ${r.size.source.count} files, ${fmtB(r.size.source.bytes)} · Copy ${r.size.destination.count} files, ${fmtB(r.size.destination.bytes)} <b style="color:${okc(r.size.ok)}">${r.size.ok ? "match" : "differ"}</b></td></tr>
 <tr><td class="k">Fingerprints</td><td>${r.check.mode === "full" ? `Every file re-read and matched by ${esc(r.check.hashType)} hash` : "Checked file-by-file during upload"} <b style="color:${okc(r.check.ok)}">${r.check.ok ? "all match" : esc(r.check.note || "problem")}</b>
-${r.check.differ.length ? `<br>Different: ${r.check.differ.map(esc).join(", ")}` : ""}${r.check.missing.length ? `<br>Missing on copy: ${r.check.missing.map(esc).join(", ")}` : ""}</td></tr>
+${r.check.differ.length ? `<br>Different: ${r.check.differ.map(esc).join(", ")}` : ""}${r.check.missing.length ? `<br>Missing on copy: ${r.check.missing.map(esc).join(", ")}` : ""}${(r.check.errors || []).length ? `<br>Couldn't be read (not a mismatch): ${r.check.errors.map(esc).join(", ")}` : ""}</td></tr>
 <tr><td class="k">Removed from LucidLink</td><td>${r.confirmedAt ? when(r.confirmedAt) : "Not yet"}</td></tr>
 ${r.backup ? `<tr><td class="k">Google Drive backup</td><td>${r.backup.status === "done" ? `✓ ${esc(r.backup.dest)} · ${r.backup.size.destination.count} files, ${fmtB(r.backup.size.destination.bytes)}, ${when(r.backup.finishedAt)}` : esc(r.backup.status)}</td></tr>` : ""}
 </table>
@@ -1794,7 +1794,7 @@ function cardHtml(it) {
     const mOk = rep.media.filter(m => m.ok === true).length, mBad = rep.media.filter(m => m.ok === false).length;
     body = `<div class="verdict">
       <div class="vbox"><div class="t">Files &amp; size</div><div class="r ${rep.size.ok ? "ok" : "bad"}">${rep.size.ok ? "✓" : "✗"} ${rep.size.source.count.toLocaleString()} file${rep.size.source.count === 1 ? "" : "s"} · ${fmtB(rep.size.source.bytes)}</div></div>
-      <div class="vbox"><div class="t">Fingerprints</div><div class="r ${rep.check.ok ? "ok" : "bad"}">${rep.check.ok ? "✓ Every file identical" : `✗ ${rep.check.differ.length} different, ${rep.check.missing.length} missing`}</div></div>
+      <div class="vbox"><div class="t">Fingerprints</div><div class="r ${rep.check.ok ? "ok" : "bad"}">${rep.check.ok ? "✓ Every file identical" : `✗ ${[[rep.check.differ.length, "different"], [rep.check.missing.length, "missing"], [(rep.check.errors || []).length, "couldn't be read (not a mismatch; checked again)"]].filter(x => x[0]).map(x => x[0] + " " + x[1]).join(", ") || "check didn't finish"}`}</div></div>
       <div class="vbox"><div class="t">MediaInfo</div><div class="r ${mBad ? "bad" : "ok"}">${rep.media.length ? (mBad ? `✗ ${mBad} mismatch` : `✓ ${mOk} of ${rep.media.length} clips match`) : "– No clips sampled"}</div></div>
     </div>`;
   }
@@ -1988,7 +1988,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.40";
+const PAGE_VERSION = "1.41";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

@@ -30,7 +30,7 @@ D=$(mktemp -d); curl -fsSL "$RAW/main.py" -o "$D/main.py"; curl -fsSL "$RAW/requ
 say "Deploying zr-power (takes 2-4 minutes)"
 gcloud functions deploy zr-power --gen2 --runtime python312 --region "$REGION" --source "$D" --entry-point power \
   --trigger-http --allow-unauthenticated --service-account "$SA" --memory 256Mi --max-instances 2 \
-  --set-env-vars "PROJECT=$PROJECT,ZONE=$ZONE,VMS=$VMS,TOKEN=$TOKEN" --project "$PROJECT" --quiet >/dev/null
+  --set-env-vars "^@^PROJECT=$PROJECT@ZONE=$ZONE@VMS=$VMS@TOKEN=$TOKEN" --project "$PROJECT" --quiet >/dev/null
 URL=$(gcloud functions describe zr-power --gen2 --region "$REGION" --project "$PROJECT" --format='value(serviceConfig.uri)')
 say "Testing it"
 curl -fsS -H "X-ZR-Token: $TOKEN" "$URL?action=status"; echo

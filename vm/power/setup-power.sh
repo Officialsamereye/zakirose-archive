@@ -27,10 +27,11 @@ gcloud projects add-iam-policy-binding "$PROJECT" --member "serviceAccount:$SA" 
 gcloud projects add-iam-policy-binding "$PROJECT" --member "serviceAccount:$NUM-compute@developer.gserviceaccount.com" --role roles/cloudbuild.builds.builder --condition=None >/dev/null 2>&1 || true
 TOKEN=$(openssl rand -hex 32)
 D=$(mktemp -d); curl -fsSL "$RAW/main.py" -o "$D/main.py"; curl -fsSL "$RAW/requirements.txt" -o "$D/requirements.txt"
+printf 'PROJECT: "%s"\nZONE: "%s"\nVMS: "%s"\nTOKEN: "%s"\n' "$PROJECT" "$ZONE" "$VMS" "$TOKEN" > "$D/env.yaml"
 say "Deploying zr-power (takes 2-4 minutes)"
 gcloud functions deploy zr-power --gen2 --runtime python312 --region "$REGION" --source "$D" --entry-point power \
   --trigger-http --allow-unauthenticated --service-account "$SA" --memory 256Mi --max-instances 2 \
-  --set-env-vars "^@^PROJECT=$PROJECT@ZONE=$ZONE@VMS=$VMS@TOKEN=$TOKEN" --project "$PROJECT" --quiet >/dev/null
+  --env-vars-file "$D/env.yaml" --project "$PROJECT" --quiet >/dev/null
 URL=$(gcloud functions describe zr-power --gen2 --region "$REGION" --project "$PROJECT" --format='value(serviceConfig.uri)')
 say "Testing it"
 curl -fsS -H "X-ZR-Token: $TOKEN" "$URL?action=status"; echo

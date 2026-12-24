@@ -709,7 +709,9 @@ async function pollServers() {
       try { const r = await afetch(serveUrl(dir, f.Name), {cache: "no-store"}); if (r.ok) out[f.Name.slice(8, -5)] = await r.json(); } catch {}
     }
     st.servers = out;
-    try { const r = await afetch(serveUrl(dir, "_control.json"), {cache: "no-store"}); st.priority = r.ok ? ((await r.json()).googlePriority || []) : []; } catch {}
+    try { const r = await afetch(serveUrl(dir, "_control.json"), {cache: "no-store"}); st.control = r.ok ? await r.json() : {}; st.priority = st.control.googlePriority || []; } catch {}
+    try { const r = await afetch(serveUrl(dir, "_power.json"), {cache: "no-store"}); st.power = r.ok ? await r.json() : null; } catch {}
+    await powerTick().catch(() => {});
     for (const name of st.priority || []) { const r = st.reports.gdrive.get(name); if (r && r.status === "passed") await setPriority(name, false).catch(() => {}); } // done: next in line
     // live Google size for projects the cloud server is sending
     for (const lane of ["gdrive"]) if (cloudLane(lane)) for (const name of st.drops[lane]) {
@@ -722,21 +724,77 @@ async function pollServers() {
 async function setPriority(name, on) {
   const dir = join(reportsFs("gdrive"), "Cloud status");
   const list = new Set(st.priority || []); on ? list.add(name) : list.delete(name);
-  await uploadText(dir, "_control.json", JSON.stringify({googlePriority: [...list], updatedAt: new Date().toISOString()}, null, 1));
+  await saveControl({googlePriority: [...list]});
   st.priority = [...list]; log(on ? `${name}: Google priority on; the cloud servers send it first and hold everything else` : `${name}: Google priority off`, "g"); render();
 }
+/* Server power: the servers turn themselves off after an idle hour; the app turns them on when work is waiting
+   (projects in a Google drop folder without a passed check, or Dropbox projects still waiting for Google), or when
+   you press On. The switch is the zr-power function; its address and key live in Cloud status/_power.json. */
+async function saveControl(patch) {
+  const dir = join(reportsFs("gdrive"), "Cloud status");
+  let cur = {}; try { const r = await afetch(serveUrl(dir, "_control.json"), {cache: "no-store"}); if (r.ok) cur = await r.json(); } catch {}
+  st.control = {...cur, ...patch, updatedAt: new Date().toISOString()};
+  await uploadText(dir, "_control.json", JSON.stringify(st.control, null, 1));
+}
+async function power(action, vm) {
+  if (!st.power || !st.power.url || !st.power.token) throw new Error("The on/off switch isn't set up yet");
+  const u = st.power.url + "?action=" + encodeURIComponent(action) + (vm ? "&vm=" + encodeURIComponent(vm) : "");
+  const r = await fetch(u, {method: action === "status" ? "GET" : "POST", headers: {"X-ZR-Token": st.power.token}, cache: "no-store"});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || j.detail || "the switch answered " + r.status);
+  return j;
+}
+function serversNeeded() {
+  const lucid = (st.drops.gdrive || []).filter(n => { const r = st.reports.gdrive.get(n), c = st.cloudStat[n] || {};
+    return c.phase !== "empty" && !(r && (r.status === "passed" || r.confirmedAt)); });
+  const bridge = [...st.reports.dropbox.values()].filter(r => r.status === "passed" && !r.dropboxClearedAt && (r.gverify || {}).status !== "passed").map(r => r.project);
+  return {"zr-lucid": lucid, "zr-bridge": bridge};
+}
+async function powerTick() {
+  if (!st.power || Date.now() - (st.powerAt || 0) < 150e3) return;
+  st.powerAt = Date.now();
+  st.vm = await power("status");
+  const need = serversNeeded(); st.powerStart = st.powerStart || {};
+  for (const [vm, list] of Object.entries(need)) {
+    if (!list.length || st.vm[vm] !== "TERMINATED" || Date.now() - (st.powerStart[vm] || 0) < 600e3) continue;
+    st.powerStart[vm] = Date.now();
+    try { await power("start", vm); st.vm[vm] = "STAGING"; log(`Turning ${vm} on: ${list.length} project${list.length > 1 ? "s" : ""} waiting (${list.slice(0, 3).join(", ")}${list.length > 3 ? "…" : ""})`, "g"); }
+    catch (e) { log(`Couldn't turn ${vm} on: ${e.message}`, "e"); }
+  }
+}
+async function powerButton(vm, on) {
+  const key = "power|" + vm; if (st.busy.has(key)) return;
+  const h = (st.servers || {})[vm] || {};
+  if (!on && /^(sending|checking|copying|priority)$/.test(h.phase || "") && !confirm(`${vm} is ${h.phase} right now. Turn it off anyway?\n\nNothing is lost: it picks up where it left off next time it's on.`)) return;
+  st.busy.add(key); render();
+  try {
+    const awake = {...((st.control || {}).awake || {})};
+    if (on) awake[vm] = new Date(Date.now() + 2 * 3600e3).toISOString(); else delete awake[vm];
+    await saveControl({awake});
+    await power(on ? "start" : "stop", vm);
+    st.vm = {...(st.vm || {}), [vm]: on ? "STAGING" : "STOPPING"}; st.powerAt = Date.now() - 120e3;
+    log(on ? `${vm}: turned on (stays on at least 2 hours, then turns off once it's idle)` : `${vm}: turned off`, "g");
+  } catch (e) { toast(`Couldn't turn ${vm} ${on ? "on" : "off"}: ${e.message}`); }
+  finally { st.busy.delete(key); render(); }
+}
+document.addEventListener("click", e => { const b = e.target.closest("[data-power]"); if (!b) return; const [vm, a] = b.dataset.power.split("|"); powerButton(vm, a === "on"); });
 function serversHtml() {
   if (!usesCloud()) return "";
   const pri = (st.priority || []).length ? `<div class="lane"><span class="dot on"></span><strong>Google priority</strong> <span>· ${(st.priority).map(esc).join(", ")} first; everything else waits its turn (Dropbox archiving carries on)</span></div>` : "";
-  const names = Object.keys(st.servers || {}).sort();
+  const names = [...new Set([...Object.keys(st.servers || {}), ...Object.keys(st.vm || {})])].sort();
   if (!names.length) return pri + `<div class="lane"><span class="dot off"></span><strong>Cloud servers</strong> <span>· no heartbeat yet (they report after their next pass starts)</span></div>`;
   return names.map(n => {
-    const h = st.servers[n], age = (Date.now() - Date.parse(h.at || 0)) / 60e3, stale = !(age < 45);
+    const h = (st.servers || {})[n] || {}, age = (Date.now() - Date.parse(h.at || 0)) / 60e3, vs = (st.vm || {})[n];
+    const off = vs === "TERMINATED" || vs === "STOPPING" || vs === "SUSPENDED", starting = vs === "STAGING" || vs === "PROVISIONING";
+    const stale = !off && !starting && !(age < 45), busy = st.busy.has("power|" + n);
+    const btn = !st.power ? "" : busy ? ` <span class="muted">…</span>` : off ? ` <button class="btn" data-power="${esc(n)}|on">On</button>` : vs === "RUNNING" ? ` <button class="btn" data-power="${esc(n)}|off">Off</button>` : "";
+    const waiting = (serversNeeded()[n] || []).length;
+    if (off || starting) return (n === names[0] ? pri : "") + `<div class="lane"><span class="dot off"></span><strong>${esc(n)}</strong> <span>· ${starting ? "turning on…" : vs === "STOPPING" ? "turning off…" : waiting ? `off · turning on for ${waiting} waiting project${waiting > 1 ? "s" : ""}` : "off · turns on when projects are waiting, or press On"}</span>${btn}</div>`;
     const what = h.phase === "limit" ? `Google's daily upload limit reached${h.until ? `, resumes ~${new Date(h.until).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"})}` : ""}`
       : h.phase === "sending" ? `sending <b>${esc(h.project || "")}</b> to Google Drive` : h.phase === "copying" ? "copying Dropbox → Google Drive"
       : h.phase === "checking" ? `fingerprint-checking <b>${esc(h.project || "")}</b>` : h.phase === "priority" ? `holding Google uploads for <b>${esc(h.project || "")}</b> (Google priority)`
-      : h.phase === "idle" ? "idle, next pass soon" : esc(h.phase || "");
-    return (n === names[0] ? pri : "") + `<div class="lane"><span class="dot ${stale ? "off" : "on"}"></span><strong>${esc(n)}</strong> <span>· ${what} · ${stale ? `<span class="bad">not heard from in ${age >= 120 ? Math.round(age / 60) + " h" : Math.round(age) + " min"}</span>` : `updated ${Math.max(0, Math.round(age))} min ago`}</span></div>`;
+      : h.phase === "idle" ? "idle, next pass soon" : h.phase === "off" ? "turning itself off (nothing to do)" : esc(h.phase || "");
+    return (n === names[0] ? pri : "") + `<div class="lane"><span class="dot ${stale ? "off" : "on"}"></span><strong>${esc(n)}</strong> <span>· ${what} · ${stale ? `<span class="bad">not heard from in ${age >= 120 ? Math.round(age / 60) + " h" : Math.round(age) + " min"}</span>` : `updated ${Math.max(0, Math.round(age))} min ago`}</span>${btn}</div>`;
   }).join("");
 }
 function run(key, fn) {
@@ -1988,7 +2046,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.41";
+const PAGE_VERSION = "1.42";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

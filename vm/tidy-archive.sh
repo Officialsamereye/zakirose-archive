@@ -32,8 +32,9 @@ while IFS= read -r P; do
   grep -Fxq "$P" "$T/dp.txt" && rclone lsjson "$DBX/$P" -R --files-only "${EX[@]}" > "$T/dlist/$P.json" 2>/dev/null
 done < "$T/all.txt"
 python3 - "$T" "$GO" > "$T/plan.json" <<'PY'
-import json, os, sys
+import json, os, sys, unicodedata
 T, go = sys.argv[1], sys.argv[2] == "1"
+N = lambda x: unicodedata.normalize("NFC", x)  # Macs write accented names decomposed; Google stores them composed
 def load(p):
     try: return json.load(open(p))
     except Exception: return None
@@ -42,8 +43,8 @@ out = []
 for p in projects:
     g = load(f"{T}/grep/{p}.json"); d = load(f"{T}/drep/{p}.json")
     gl = load(f"{T}/glist/{p}.json"); dl = load(f"{T}/dlist/{p}.json")
-    gmap = {f["Path"]: f["Size"] for f in gl} if gl is not None else None
-    dmap = {f["Path"]: f["Size"] for f in dl} if dl is not None else None
+    gmap = {N(f["Path"]): f["Size"] for f in gl} if gl is not None else None
+    dmap = {N(f["Path"]): f["Size"] for f in dl} if dl is not None else None
     rep = g if g and g.get("lane") == "gdrive" else (d or g)
     verified = bool((g and g.get("lane") == "gdrive" and g.get("status") == "passed") or
                     (d and ((d.get("gverify") or {}).get("status") == "passed" or d.get("dropboxClearedAt"))))
@@ -51,7 +52,7 @@ for p in projects:
     ledger = {}
     for r in (g, d):
         if r and isinstance(r.get("files"), dict):
-            for k, v in r["files"].items(): ledger[k] = v[0] if isinstance(v, list) else v
+            for k, v in r["files"].items(): ledger[N(k)] = v[0] if isinstance(v, list) else v
     item = {"project": p, "report": "google" if (g and g.get("lane") == "gdrive") else ("dropbox" if d else ("google" if g else None)),
             "verifiedInGoogle": verified, "confirmedOffLucid": confirmed, "ledgerFiles": len(ledger),
             "google": None if gmap is None else {"files": len(gmap), "bytes": sum(gmap.values())},
@@ -105,9 +106,10 @@ if [ "$GO" = 1 ]; then
     # re-check right before clearing: Dropbox must still be a subset of Google
     rclone lsjson "$DBX/$P" -R --files-only "${EX[@]}" > "$T/d2.json" 2>/dev/null || continue
     if ! python3 - "$T/d2.json" "$T/glist/$P.json" <<'PY'
-import json, sys
-d = {f["Path"]: f["Size"] for f in json.load(open(sys.argv[1]))}
-g = {f["Path"]: f["Size"] for f in json.load(open(sys.argv[2]))}
+import json, sys, unicodedata
+N = lambda x: unicodedata.normalize("NFC", x)
+d = {N(f["Path"]): f["Size"] for f in json.load(open(sys.argv[1]))}
+g = {N(f["Path"]): f["Size"] for f in json.load(open(sys.argv[2]))}
 sys.exit(0 if all(g.get(k) == s for k, s in d.items()) else 1)
 PY
     then echo "  ✗ $P changed in Dropbox; skipped"; continue; fi

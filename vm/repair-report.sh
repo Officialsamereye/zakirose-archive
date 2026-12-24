@@ -7,6 +7,8 @@
 set -eu
 [ $# -ge 5 ] || { echo "Usage: $0 <project> <verifiedAt> <confirmedAt> <files> <bytes> [LucidLink folder]"; exit 2; }
 P="$1"; VERIFIED="$2"; CONFIRMED="$3"; N="$4"; B="$5"; SRCDIR="${6:-}"
+[ "$CONFIRMED" = now ] && CONFIRMED=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+export ZR_NOTE="${ZR_NOTE:-}" ZR_WHY="${ZR_WHY:-}"
 export RCLONE_CONFIG="${RCLONE_CONFIG:-/etc/zr/rclone.conf}"
 GD="${ZR_GD:-GoogleDrive:ZR Archive}"; REP="$GD/_Archive Reports"
 EX=(--exclude ".DS_Store" --exclude "._*" --exclude "Thumbs.db" --exclude "desktop.ini" --exclude ".lucid*" --exclude "*.partial")
@@ -16,7 +18,7 @@ echo "› Listing $P in Google Drive…"
 rclone lsjson "$GD/$P" -R --files-only --hash "${EX[@]}" > "$T/list.json"
 rclone cat "$REP/$P.json" > "$T/old.json" 2>/dev/null || echo '{}' > "$T/old.json"
 python3 - "$P" "$VERIFIED" "$CONFIRMED" "$N" "$B" "$SRCDIR" "$GD" "$T/list.json" "$T/old.json" > "$T/report.json" <<'PY'
-import json, sys, datetime
+import json, sys, datetime, os
 p, verified, confirmed, n, b, srcdir, gd, lst, oldf = sys.argv[1:10]
 n, b = int(n), int(b)
 files = json.load(open(lst))
@@ -33,11 +35,11 @@ print(json.dumps({"app": "Zaki Rose Archive", "version": 1, "lane": "gdrive", "d
   "verifiedAt": verified,
   "size": {"source": dict(size, fs=srcdir), "destination": dict(size, fs=f"{gd}/{p}"), "ok": True},
   "check": {"mode": "full", "ok": True, "hashType": "md5", "differ": [], "missing": [], "errors": [],
-            "note": f"{n} of {n} files fingerprint-matched by the cloud server"},
+            "note": os.environ.get("ZR_NOTE") or f"{n} of {n} files fingerprint-matched by the cloud server"},
   "media": [], "mediaOk": True, "status": "passed", "confirmedAt": confirmed, "removedBytes": b,
   "files": {f["Path"]: [f["Size"], f["ModTime"], (f.get("Hashes") or {}).get("md5")] for f in files},
   "ledgerFrom": "Google Drive listing",
-  "restored": {"at": today, "why": "A late re-check on the cloud server replaced this report while the project was being removed from LucidLink. Restored from the original check and Google's own file list; every file and byte matches what was verified."}}, indent=1))
+  "restored": {"at": today, "why": os.environ.get("ZR_WHY") or "A late re-check on the cloud server replaced this report while the project was being removed from LucidLink. Restored from the original check and Google's own file list; every file and byte matches what was verified."}}, indent=1))
 PY
 RC=$?
 [ $RC -eq 0 ] || exit $RC

@@ -101,6 +101,27 @@ elif mode == "say":
           + ("" if r["ok"] else f' · missing {c["missing"]}, differ {c["differ"]}, unreadable {c["errors"]}'))
 PY
 
+CTRL_FILE="$HBDIR/_control.json"
+# ---- power: turn this server off after an idle hour (the Mac app turns it on when it's needed) ----
+POWER_ENV="${ZR_POWER_ENV:-/etc/zr/power.env}"; IDLE_SECS="${ZR_IDLE:-3600}"; LASTWORK=$(date +%s); ME="${ZR_NAME:-$(hostname)}"
+power_off_if_idle() { # $1: 1 if this pass did any work. Returns 0 only if the server is being turned off.
+  [ "${1:-0}" = 1 ] && { LASTWORK=$(date +%s); return 1; }
+  local cfg; cfg=$(cat "$POWER_ENV" 2>/dev/null || sudo -n cat "$POWER_ENV" 2>/dev/null || true)
+  [ -n "$cfg" ] || return 1
+  [ $(( $(date +%s) - LASTWORK )) -ge "$IDLE_SECS" ] || return 1
+  # stay on while asked to: _control.json "awake": {"<server>": "<until, ISO time>"} (the app's On button, MediaVault)
+  if rclone cat "$CTRL_FILE" 2>/dev/null | python3 -c 'import json,sys,datetime
+try: u = json.load(sys.stdin).get("awake", {}).get(sys.argv[1], "")
+except Exception: u = ""
+try: sys.exit(0 if u and datetime.datetime.fromisoformat(u.replace("Z", "+00:00")) > datetime.datetime.now(datetime.timezone.utc) else 1)
+except Exception: sys.exit(1)' "$ME"; then return 1; fi
+  local POWER_URL="" POWER_TOKEN=""; eval "$(printf '%s\n' "$cfg" | grep -E '^POWER_(URL|TOKEN)="[^"`$]*"$')"
+  [ -n "$POWER_URL" ] && [ -n "$POWER_TOKEN" ] || return 1
+  say "Nothing to do for $((IDLE_SECS / 60)) minutes: turning this server off. It turns back on when projects are waiting or you press On in the app."
+  hb off
+  if curl -fsS -m 60 -X POST -H "X-ZR-Token: $POWER_TOKEN" "$POWER_URL?action=stop&vm=$ME" >>"$LOG" 2>&1; then sleep 900; return 0; fi
+  say "Couldn't turn off; staying on"; LASTWORK=$(date +%s); return 1
+}
 selfupdate() {
   curl -fsSL "$SRCURL" -o "$W/new-worker.sh" 2>/dev/null || return 0
   if ! cmp -s "$W/new-worker.sh" "$SELF" && bash -n "$W/new-worker.sh"; then
@@ -111,6 +132,7 @@ selfupdate() {
 while true; do
   [ -z "${ZR_NOUPDATE:-}" ] && selfupdate
   PRIO=$(prio_active | paste -sd, -)
+  WORKED=0
   LOGSZ=$(stat -c %s "$HOMEDIR/copy.log" 2>/dev/null || echo 0)
   if [ -n "$PRIO" ]; then # Google priority: only send the priority projects' Dropbox parts; everything else waits
     say "Google priority: $PRIO. Holding other Dropbox → Google copies"; hb priority "$PRIO"
@@ -132,6 +154,7 @@ while true; do
     G=$(rclone size "$GD/$P" --json "${EX[@]}" 2>/dev/null) || G='{"count":0,"bytes":0}'
     PREV=$(rclone cat "$RES/$P.json" 2>/dev/null || true)
     ACT=$(python3 "$W/zr_check.py" decide "$D" "$G" "$PREV")
+    [ "$ACT" != skip ] && WORKED=1
     case "$ACT" in
       wait) say "$P: Google Drive doesn't have every file yet; next pass"; continue ;;
       skip) continue ;;
@@ -155,6 +178,8 @@ while true; do
     say "$P: $(python3 "$W/zr_check.py" say "$W/result.json")"
   done 3< "$W/projects.txt"
   if [ -n "${LIMITED:-}" ]; then hb limit; elif [ -n "$PRIO" ]; then hb priority "$PRIO"; else hb idle; fi
+  { [ -n "${LIMITED:-}" ] || [ -n "$PRIO" ]; } && WORKED=1
+  power_off_if_idle "$WORKED" && continue
   say "Pass complete; next pass in 30 minutes"
   sleep "${ZR_SLEEP:-1800}"
 done

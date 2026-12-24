@@ -31,6 +31,14 @@ say "Downloading the latest version"
 curl -fsSL "https://codeload.github.com/$REPO/tar.gz/refs/heads/$BRANCH" | tar -xz -C "$TMP"
 SRC="$(find "$TMP" -maxdepth 2 -type d -name "$APP" | head -n 1)"
 [ -n "$SRC" ] || { echo "Download didn't contain the app."; exit 1; }
+# Up to 1.40 the client list and rates were built into the app; they're private now.
+# Keep this Mac's copy of them beside its settings before the old app is replaced.
+OLD="$DEST/$APP/Contents/Resources/ui/index.html"; KEEP="$SUP/before-1.41.txt"
+if [ -f "$OLD" ] && [ ! -s "$KEEP" ]; then
+  mkdir -p "$SUP"
+  (umask 077; sed -n '/^const DEFAULTS = {/,/^};/p' "$OLD" > "$KEEP")
+  if [ ! -s "$KEEP" ]; then rm -f "$KEEP"; echo "Couldn't read the client list from the installed app, so nothing was changed."; exit 1; fi
+fi
 rm -rf "$DEST/$APP"
 cp -R "$SRC" "$DEST/"
 chmod +x "$DEST/$APP/Contents/MacOS/ZakiRoseArchive"

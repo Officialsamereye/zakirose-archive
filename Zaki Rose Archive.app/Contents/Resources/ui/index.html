@@ -318,8 +318,10 @@ td{padding:10px;border-bottom:1px solid var(--line)}
   </div>
   <div class="row">
     <div class="f"><label>LucidLink renewal discount ($ / year)</label><input id="s_llDisc" type="number"></div>
-    <div class="f"></div>
+    <div class="f"><label>Markup on client bills (%)</label><input id="s_mkPct" type="number" min="0" step="1"></div>
   </div>
+  <div class="f"><label>Folders that hold several projects</label><input id="s_groups" placeholder="ClientA, ClientB/Campaign">
+    <div class="hint">Separate them with commas. Clients, folders and rates are saved on this Mac only.</div></div>
 
   <div style="display:flex;gap:10px;margin-top:24px">
     <button class="btn primary" id="saveSettings">Save</button>
@@ -371,21 +373,17 @@ const DEFAULTS = {
   backup: {enabled: false, path: "", dailyGB: 2000},
   transfers: 32, parallel: 1, autoStart: true, verify: "full", samples: 6,
   speed: {start: "08:00", end: "19:00", work: "25M", off: "off", weekends: true},
-  money: {v: 2, llPerTBmo: 46.04, llPlanTB: 45, dbxPerTBmo: 10, overPerTBmo: 80, discount: 1500},
+  money: {v: 2, llPerTBmo: 0, llPlanTB: 0, dbxPerTBmo: 0, overPerTBmo: 0, discount: 0},
   held: [], bwlimit: "",
   // More LucidLink drop folders that feed the same Dropbox archive (e.g. the Gold share).
   extraDrops: {dropbox: ["/Volumes/zakirose/gold/DropboxArchive"], gdrive: ["/Volumes/zakirose/gold/GoogleDriveBackup"]},
   // Client storage chargeback: projects are found in these folders, or by name anywhere on the shares.
-  clients: [
-    {id: "imt", name: "IMT / State Farm", folders: ["IMT"], match: "IMT|State.?Farm|Gamerhood|\\bGH\\d|GTAxSF|runDisney|Vizient"},
-    {id: "triumph", name: "Triumph", folders: ["Triumph"], match: "Triumph"},
-    {id: "525", name: "525 Rosario", folders: ["525Rosario"], match: "_525_|525Rosario|Messi"},
-    {id: "mybookie", name: "MyBookie", folders: [], match: "MyBookie"},
-    {id: "chaser", name: "Chaser", folders: [], match: "Chase.?Water|Chaser"}],
+  // Client names, folders and rates are private: they live in settings.json on this Mac, never in this file.
+  clients: [],
   // Folders on a share that hold one project per subfolder.
-  groupFolders: ["525Rosario", "Fanatics", "IMT", "IMT/State_Farm", "Triumph", "ZakiRose", "Sizzles", "JD_Creative", "Ricardo", "MessyMiddle", "Motion"],
+  groupFolders: [],
   projectClient: {},
-  clientBins: {}, clientMarkup: {pct: 30, on: true}
+  clientBins: {}, clientMarkup: {pct: 0, on: false}
 };
 
 const st = {
@@ -530,12 +528,22 @@ function currentLimit(sp) {
   if (sp.weekends && (day === 0 || day === 6)) return sp.off;
   return hm >= sp.start && hm < sp.end ? sp.work : sp.off;
 }
+// Up to 1.40 the client list and rates were built into the app. The installer keeps that
+// part of the old copy beside settings.json; anything settings.json doesn't have comes from it.
+async function fromBefore141() {
+  try {
+    const r = await afetch(serveUrl(st.env.supportDir, "before-1.41.txt"), {cache: "no-store"}); if (!r.ok) return {};
+    const old = new Function("return " + (await r.text()).replace(/^\s*const DEFAULTS\s*=\s*/, ""))();
+    const out = {}; for (const k of ["clients", "groupFolders", "money", "clientMarkup"]) if (old[k]) out[k] = old[k];
+    return out;
+  } catch { return {}; }
+}
 async function loadSettings() {
   let s = {};
   try { const r = await afetch(serveUrl(st.env.supportDir, "settings.json"), {cache: "no-store"}); if (r.ok) s = await r.json(); } catch {}
   if (s.money && s.money.v !== 2) delete s.money; // old yearly model → new monthly model
   if (Array.isArray(s.clients) && s.clients.some(c => c.allArchived !== undefined || (c.folders || []).some(f => f.startsWith("/")))) delete s.clients; // old one-client setup
-  st.settings = deepMerge(structuredClone(DEFAULTS), s);
+  st.settings = deepMerge(deepMerge(structuredClone(DEFAULTS), await fromBefore141()), s);
 }
 function deepMerge(a, b) { for (const k in b) a[k] = b[k] && typeof b[k] === "object" && !Array.isArray(b[k]) ? deepMerge(a[k] || {}, b[k]) : b[k]; return a; }
 async function saveSettings() {
@@ -1174,7 +1182,7 @@ function clientOf(p) {
   return "";
 }
 function clRows(view) {
-  const s = st.settings, m = s.money, mk = s.clientMarkup || {pct: 30, on: true};
+  const s = st.settings, m = s.money, mk = s.clientMarkup || {pct: 0, on: false};
   return st.inv.map(p => {
     const z = p.path ? CL_SIZES[p.path] : {bytes: p.bytes, count: p.count};
     const client = clientOf(p), tb = TB(z && z.bytes);
@@ -1186,7 +1194,7 @@ function clRows(view) {
 function renderClients() {
   const s = st.settings; if (!s.clients || !$("#clients")) return;
   if ($("#clients").contains(document.activeElement) && document.activeElement.tagName === "SELECT") return; // don't redraw under an open menu
-  const mk = s.clientMarkup || {pct: 30, on: true}, view = st.clView, cl = s.clients;
+  const mk = s.clientMarkup || {pct: 0, on: false}, view = st.clView, cl = s.clients;
   const d$ = n => "$" + (n || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
   const fl = (k, v) => { const prev = st.clPrev.get(k); st.clPrev.set(k, v); return prev !== undefined && prev !== v ? " flash" : ""; };
   const rows = clRows(view), sum = k => rows.reduce((a, r) => a + r[k], 0);
@@ -1245,13 +1253,13 @@ document.addEventListener("click", async e => {
   if (e.target.closest("#clAdd")) {
     const name = (prompt("New client name:") || "").trim(); if (!name) return;
     const id = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "client" + Date.now();
-    const match = (prompt(`Folder or project names that belong to ${name} (optional, e.g. "Fanatics|FanCash"):`) || "").trim();
+    const match = (prompt(`Folder or project names that belong to ${name} (optional, e.g. "Acme|AcmeSport"):`) || "").trim();
     st.settings.clients.push({id, name, folders: [], match}); st.clView = id; try { localStorage.setItem("zra.clview", id); } catch {}
     render(); await saveSettings();
   }
 });
 document.addEventListener("change", async e => {
-  if (e.target.matches("[data-clmk]")) { st.settings.clientMarkup = {...(st.settings.clientMarkup || {pct: 30}), on: e.target.checked}; render(); await saveSettings(); }
+  if (e.target.matches("[data-clmk]")) { st.settings.clientMarkup = {...(st.settings.clientMarkup || {pct: 0}), on: e.target.checked}; render(); await saveSettings(); }
   if (e.target.id === "clView") { st.clView = e.target.value; try { localStorage.setItem("zra.clview", st.clView); } catch {} e.target.blur(); render(); }
   if (e.target.matches("[data-clpick]")) { st.settings.projectClient = st.settings.projectClient || {}; st.settings.projectClient[e.target.dataset.clpick] = e.target.value; e.target.blur(); render(); await saveSettings(); }
 });
@@ -1598,7 +1606,7 @@ function render() {
   $("#kM").textContent = fmtB(moved).replace(/^0 B$/, "0 TB");
   $("#kMs").textContent = `${hist.length} project${hist.length === 1 ? "" : "s"} confirmed and removed`;
   $("#kS").textContent = money(Math.max(0, save));
-  $("#kSs").textContent = `$${m.llPerTBmo}/TB/mo LucidLink vs $${m.dbxPerTBmo}/TB/mo Dropbox`;
+  $("#kSs").textContent = !(m.llPerTBmo && m.dbxPerTBmo) ? "Add your rates in Settings" : `$${m.llPerTBmo}/TB/mo LucidLink vs $${m.dbxPerTBmo}/TB/mo Dropbox`;
   renderCost(s.money, st.llDu && st.llDu.Total > 0 ? TB(st.llDu.Total - st.llDu.Free) : null);
   renderClients();
   if (st.llDu && st.llDu.Total > 0) {
@@ -1682,6 +1690,7 @@ function gvAction(r) {
   return `<button class="btn" data-dbxclear="${esc(r.project)}">Clear from Dropbox</button>`;
 }
 function renderCost(m, usedTB) {
+  if (!(m.llPerTBmo > 0 && m.dbxPerTBmo > 0 && m.llPlanTB > 0)) { $("#cost").innerHTML = `<div class="hint">Add what you pay per TB, and your LucidLink plan size, under Settings → Cost model.</div>`; return; }
   const d$ = n => "$" + n.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
   const ll = tb => tb * m.llPerTBmo * 12, dbx = tb => tb * m.dbxPerTBmo * 12;
   const mo = tb => (ll(tb) - m.discount) / 12 / tb;
@@ -1857,7 +1866,7 @@ async function openSettings() {
   const v = {s_dropDropbox: dropFs("dropbox"), s_dropGdrive: dropFs("gdrive"), s_dbxPath: s.lanes.dropbox.path,
     s_gdPath: s.lanes.gdrive.path, s_reports: s.reportsFolder, s_wStart: s.speed.start, s_wEnd: s.speed.end, s_wLimit: s.speed.work,
     s_oLimit: s.speed.off, s_transfers: String(s.transfers), s_parallel: String(s.parallel), s_samples: String(s.samples), 
-    s_llPer: s.money.llPerTBmo, s_llTarget: s.money.llPlanTB, s_dbxPer: s.money.dbxPerTBmo, s_dbxFree: s.money.overPerTBmo, s_llDisc: s.money.discount};
+    s_llPer: s.money.llPerTBmo, s_llTarget: s.money.llPlanTB, s_dbxPer: s.money.dbxPerTBmo, s_dbxFree: s.money.overPerTBmo, s_llDisc: s.money.discount, s_mkPct: (s.clientMarkup || {}).pct || 0, s_groups: (s.groupFolders || []).join(", ")};
   for (const k in v) $("#" + k).value = v[k];
   $("#s_bkEnabled").checked = s.backup.enabled; $("#s_bkCloud").checked = !!s.backup.cloud; $("#s_bkPath").value = s.backup.path; $("#s_bkDaily").value = String(s.backup.dailyGB);
   $("#s_gdEnabled").checked = s.lanes.gdrive.enabled; $("#s_gdCloud").checked = !!s.lanes.gdrive.cloud; $("#s_weekends").checked = s.speed.weekends; $("#s_auto").checked = s.autoStart;
@@ -1879,7 +1888,10 @@ $("#saveSettings").onclick = async () => {
   s.speed = {start: g("s_wStart") || "08:00", end: g("s_wEnd") || "19:00", work: g("s_wLimit"), off: g("s_oLimit"), weekends: $("#s_weekends").checked};
   s.transfers = Number(g("s_transfers")); s.parallel = Number(g("s_parallel")); s.samples = Number(g("s_samples")); s.verify = "full";
   s.autoStart = $("#s_auto").checked;
-  s.money = {v: 2, llPerTBmo: +g("s_llPer") || 46.04, llPlanTB: +g("s_llTarget") || 45, dbxPerTBmo: +g("s_dbxPer") || 10, overPerTBmo: +g("s_dbxFree") || 80, discount: +g("s_llDisc") || 0};
+  s.money = {v: 2, llPerTBmo: +g("s_llPer") || 0, llPlanTB: +g("s_llTarget") || 0, dbxPerTBmo: +g("s_dbxPer") || 0, overPerTBmo: +g("s_dbxFree") || 0, discount: +g("s_llDisc") || 0};
+  const pct = Math.max(0, +g("s_mkPct") || 0), was = s.clientMarkup || {pct: 0, on: false};
+  s.clientMarkup = {pct, on: pct > 0 && (was.pct ? was.on : true)};
+  s.groupFolders = g("s_groups").split(",").map(x => x.trim().replace(/^\/+|\/+$/g, "")).filter(Boolean);
   try { await saveSettings(); toast("Settings saved"); log("Settings saved");
     if (Number(s.transfers) !== oldTransfers || Number(s.parallel) < oldParallel) restartCopies(); closeSettings(); st.reportMods.clear(); await scan(); await refreshAbout(); render(); }
   catch (e) { toast("Couldn't save: " + e.message); }
@@ -1988,7 +2000,7 @@ async function tick() {
   }
   ticking = false; render();
 }
-const PAGE_VERSION = "1.40";
+const PAGE_VERSION = "1.41";
 document.addEventListener("DOMContentLoaded",()=>{const v=document.getElementById("ver");if(v)v.textContent="v"+PAGE_VERSION;});
 (async function boot() {
   try { st.env = await (await afetch("env.json", {cache: "no-store"})).json(); } catch { st.env = {}; }

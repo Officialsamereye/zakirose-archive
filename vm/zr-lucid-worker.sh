@@ -39,7 +39,7 @@ except Exception: sys.exit(1)' || echo "$PP"
 
 CTRL_FILE="$STAT/_control.json"
 # ---- power: turn this server off after an idle hour (the Mac app turns it on when it's needed) ----
-POWER_ENV="${ZR_POWER_ENV:-/etc/zr/power.env}"; IDLE_SECS="${ZR_IDLE:-3600}"; LASTWORK=$(date +%s); ME="${ZR_NAME:-$(hostname)}"
+POWER_ENV="${ZR_POWER_ENV:-/etc/zr/power.env}"; IDLE_SECS="${ZR_IDLE:-3600}"; LASTWORK=$(date +%s); ME="${ZR_NAME:-$(hostname -s)}"
 power_off_if_idle() { # $1: 1 if this pass did any work. Returns 0 only if the server is being turned off.
   [ "${1:-0}" = 1 ] && { LASTWORK=$(date +%s); return 1; }
   local cfg; cfg=$(cat "$POWER_ENV" 2>/dev/null || sudo -n cat "$POWER_ENV" 2>/dev/null || true)
